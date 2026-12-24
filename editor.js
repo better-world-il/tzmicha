@@ -1,0 +1,264 @@
+// פורום צמיחה: עורך הכתיבה והעיצוב של ההודעות
+'use strict';
+
+/* ---------- מעיצוב לתצוגה ---------- */
+
+// הכול נבנה כאלמנטים וטקסט (לא HTML), כדי שאי אפשר יהיה להזריק קוד להודעה.
+const INLINE = new RegExp([
+  '`(?<code>[^`\\n]+)`',
+  '!\\[(?<alt>[^\\]\\n]*)\\]\\((?<image>https://[^\\s)]+)\\)',
+  '\\[(?<label>[^\\]\\n]+)\\]\\((?<href>https?://[^\\s)]+)\\)',
+  '%\\((?<color>#[0-9a-fA-F]{6})\\)\\[(?<colored>[^\\]\\n]+)\\]',
+  '\\|\\|(?<spoiler>.+?)\\|\\|',
+  '\\*\\*\\*(?<both>.+?)\\*\\*\\*',
+  '\\*\\*(?<bold>.+?)\\*\\*',
+  '~~(?<strike>.+?)~~',
+  '\\*(?<italic>[^\\s*](?:[^*\\n]*[^\\s*])?)\\*',
+  '(?<url>https?://[^\\s<>"]+)',
+  '(?<![\\p{L}\\p{N}_])@(?<user>[\\p{L}\\p{N}_-]{2,20})',
+].join('|'), 'gu');
+
+const outside = (href, ...children) => h('a', { href, target: '_blank', rel: 'noopener noreferrer nofollow' }, children);
+
+function spoiler(children) {
+  const hidden = h('span', { class: 'spoiled', hidden: true }, children);
+  const button = h('button', { type: 'button', class: 'spoiler', 'aria-expanded': 'false', onclick: () => {
+    hidden.hidden = !hidden.hidden;
+    button.setAttribute('aria-expanded', String(!hidden.hidden));
+    button.textContent = hidden.hidden ? 'ספוילר: הצגה' : 'ספוילר: הסתרה';
+  } }, 'ספוילר: הצגה');
+  return [button, hidden];
+}
+
+function inline(value, depth = 0) {
+  if (depth > 4) return [value];
+  const out = [];
+  let last = 0;
+  for (const match of value.matchAll(INLINE)) {
+    const g = match.groups;
+    const inner = (text) => inline(text, depth + 1);
+    out.push(value.slice(last, match.index));
+    last = match.index + match[0].length;
+    if (g.code !== undefined) out.push(h('code', { dir: 'auto' }, g.code));
+    else if (g.image) out.push(h('img', { src: g.image, alt: g.alt, loading: 'lazy', referrerpolicy: 'no-referrer' }));
+    else if (g.href) out.push(outside(g.href, inner(g.label)));
+    else if (g.color) out.push(h('span', { style: `color:${g.color}` }, inner(g.colored)));
+    else if (g.spoiler !== undefined) out.push(...spoiler(inner(g.spoiler)));
+    else if (g.both !== undefined) out.push(h('b', null, h('i', null, inner(g.both))));
+    else if (g.bold !== undefined) out.push(h('b', null, inner(g.bold)));
+    else if (g.strike !== undefined) out.push(h('s', null, inner(g.strike)));
+    else if (g.italic !== undefined) out.push(h('i', null, inner(g.italic)));
+    else if (g.url) out.push(outside(g.url, g.url));
+    else out.push(h('a', { href: `#/user/${encodeURIComponent(g.user)}` }, `@${g.user}`));
+  }
+  out.push(value.slice(last));
+  return out.filter((part) => part !== '');
+}
+
+// יישור שורה: |-מרכז-|  ,  |-שמאל  ,  ימין-|  ,  |=לשני הצדדים=|
+function alignment(line) {
+  if (line.length >= 4 && line.startsWith('|=') && line.endsWith('=|')) return ['justify', line.slice(2, -2)];
+  if (line.length >= 4 && line.startsWith('|-') && line.endsWith('-|')) return ['center', line.slice(2, -2)];
+  if (line.startsWith('|-')) return ['left', line.slice(2)];
+  if (line.endsWith('-|')) return ['right', line.slice(0, -2)];
+  return null;
+}
+
+const BULLET = /^\s*[-*]\s+(.*)$/;
+const NUMBER = /^\s*\d+[.)]\s+(.*)$/;
+const QUOTE = /^>\s?(.*)$/;
+
+function richText(value) {
+  const lines = String(value).replace(/\r\n?/g, '\n').split('\n');
+  const root = h('div', { class: 'body', dir: 'auto' });
+  let paragraph = [];
+  const flush = () => {
+    if (paragraph.length) root.append(h('p', null, paragraph.flatMap((line, i) => (i ? [h('br'), ...inline(line)] : inline(line)))));
+    paragraph = [];
+  };
+  // אוסף שורות רצופות שמתאימות לתבנית
+  const collect = (start, pattern) => {
+    const items = [];
+    let i = start;
+    for (; i < lines.length && pattern.test(lines[i]); i++) items.push(pattern.exec(lines[i])[1]);
+    return [items, i - 1];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let match;
+    if (line.startsWith('```')) {
+      flush();
+      const code = [];
+      for (i++; i < lines.length && !lines[i].startsWith('```'); i++) code.push(lines[i]);
+      root.append(h('pre', { dir: 'ltr' }, h('code', null, code.join('\n'))));
+    } else if ((match = /^(#{1,3})\s+(.*)$/.exec(line))) {
+      flush();
+      root.append(h(`h${match[1].length + 2}`, null, inline(match[2])));
+    } else if (BULLET.test(line) || NUMBER.test(line)) {
+      flush();
+      const ordered = NUMBER.test(line);
+      const [items, end] = collect(i, ordered ? NUMBER : BULLET);
+      root.append(h(ordered ? 'ol' : 'ul', null, items.map((t) => h('li', null, inline(t)))));
+      i = end;
+    } else if (QUOTE.test(line)) {
+      flush();
+      const [items, end] = collect(i, QUOTE);
+      root.append(h('blockquote', null, items.flatMap((t, n) => (n ? [h('br'), ...inline(t)] : inline(t)))));
+      i = end;
+    } else if (alignment(line)) {
+      flush();
+      const [side, text] = alignment(line);
+      root.append(h('p', { style: `text-align:${side}` }, inline(text)));
+    } else if (line.trim() === '') {
+      flush();
+    } else {
+      paragraph.push(line);
+    }
+  }
+  flush();
+  return root;
+}
+
+// טקסט נקי לתקציר ברשימת הנושאים
+const plainText = (value) => String(value || '')
+  .replace(/\|\|.+?\|\|/g, '(ספוילר)')
+  .replace(/!\[[^\]]*\]\([^)]*\)/g, '(תמונה)')
+  .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+  .replace(/%\(#[0-9a-fA-F]{6}\)/g, '')
+  .replace(/\*+|~~|`+|^#+\s|\|[-=]|[-=]\|/gm, '');
+
+/* ---------- העורך ---------- */
+
+const TOOL_ICONS = {
+  list: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
+  numbers: 'M10 6h11M10 12h11M10 18h11M4 4h1v5M4 9h2M4 15h2v2H4v3h2',
+  code: 'M16 18l6-6-6-6M8 6l-6 6 6 6',
+  link: 'M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1',
+  image: 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3M21 15l-5-5L5 21',
+  quote: 'M7 7H4v6h4c0 2-1 3-3 4M17 7h-3v6h4c0 2-1 3-3 4',
+  right: 'M3 6h18M9 12h12M6 18h15',
+  center: 'M3 6h18M7 12h10M5 18h14',
+  left: 'M3 6h18M3 12h12M3 18h15',
+  justify: 'M3 6h18M3 12h18M3 18h18',
+  spoiler: 'M3 3l18 18M10.6 5.1A10 10 0 0 1 22 12a17 17 0 0 1-3 3.7M6.6 6.6A17 17 0 0 0 2 12s3 7 10 7a10 10 0 0 0 4.4-1M9.9 9.9a3 3 0 0 0 4.2 4.2',
+  emoji: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20M8 14s1.5 2 4 2 4-2 4-2M9 9h.01M15 9h.01',
+  expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
+  eye: 'M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6',
+  help: 'M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01',
+};
+for (const [name, path] of Object.entries(TOOL_ICONS)) ICONS[`tool-${name}`] = path;
+
+const EMOJIS = ['🙂', '😀', '😂', '😉', '😍', '🤔', '😎', '😢', '👍', '👎', '🙏', '👏', '💪', '💡', '🚀', '🎉', '✅', '❌', '⭐', '🔥', '❤️', '🐛', '💻', '📱'];
+
+const HELP = [
+  ['**מודגש**', 'טקסט מודגש'], ['*נטוי*', 'טקסט נטוי'], ['~~מחוק~~', 'קו חוצה'], ['# כותרת', 'כותרת (אפשר עד ###)'],
+  ['- פריט', 'רשימה'], ['1. פריט', 'רשימה ממוספרת'], ['> ציטוט', 'ציטוט'], ['`קוד`', 'קוד בתוך שורה'], ['```', 'שורה כזו לפני ואחרי קוד ארוך'],
+  ['[טקסט](https://...)', 'קישור'], ['![תיאור](https://...)', 'תמונה מקישור'], ['%(#d32f2f)[טקסט]', 'צבע'],
+  ['|-טקסט-|', 'מרכז'], ['||טקסט||', 'ספוילר'], ['@שם', 'תיוג משתמש'],
+];
+
+// עוטף תיבת טקסט בסרגל כלים ובתצוגה מקדימה
+function editor(area) {
+  area.classList.add('editor-area');
+  area.setAttribute('dir', 'auto');
+  const preview = h('div', { class: 'editor-preview', 'aria-label': 'תצוגה מקדימה' });
+  const draw = () => preview.replaceChildren(area.value ? richText(area.value) : h('div', { class: 'hint' }, 'כאן תופיע התצוגה המקדימה'));
+
+  const changed = () => area.dispatchEvent(new Event('input', { bubbles: true }));
+  const replace = (text, start, end, selectFrom, selectTo) => {
+    area.setRangeText(text, start, end, 'end');
+    area.focus();
+    area.setSelectionRange(start + selectFrom, start + selectTo);
+    changed();
+  };
+  // מקיף את הטקסט המסומן (או טקסט לדוגמה) בסימנים
+  const wrap = (before, after, sample) => {
+    const { selectionStart: start, selectionEnd: end } = area;
+    const text = area.value.slice(start, end) || sample;
+    replace(before + text + after, start, end, before.length, before.length + text.length);
+  };
+  // פועל על כל השורות שבסימון
+  const lines = (before, after, sample) => {
+    const start = area.value.lastIndexOf('\n', area.selectionStart - 1) + 1;
+    let end = area.value.indexOf('\n', area.selectionEnd);
+    if (end < 0) end = area.value.length;
+    const text = area.value.slice(start, end) || sample;
+    const result = text.split('\n').map((line) => before + line + after).join('\n');
+    replace(result, start, end, before.length, result.length - after.length);
+  };
+  const block = (before, after, sample) => {
+    const start = area.selectionStart;
+    const lead = start === 0 || area.value[start - 1] === '\n' ? '' : '\n';
+    wrap(lead + before, after, sample);
+  };
+  const address = (question) => {
+    const value = (prompt(question, 'https://') || '').trim();
+    if (!value) return null;
+    if (/^https:\/\/[^\s()]+$/.test(value)) return value;
+    toast('צריך כתובת מלאה שמתחילה ב-https:// בלי רווחים וסוגריים');
+    return null;
+  };
+
+  const button = (label, content, onclick) => h('button', { type: 'button', class: 'tool', title: label, 'aria-label': label, onclick }, content);
+  const tool = (name, label, onclick) => button(label, icon(`tool-${name}`), onclick);
+
+  const panel = h('div', { class: 'editor-panel', hidden: true });
+  const openPanel = (name, content) => {
+    const same = !panel.hidden && panel.dataset.name === name;
+    panel.hidden = same;
+    panel.dataset.name = name;
+    if (!same) panel.replaceChildren(...content);
+  };
+
+  const color = h('input', { type: 'color', value: '#d32f2f', class: 'tool color', title: 'צבע טקסט', 'aria-label': 'צבע טקסט' });
+  color.addEventListener('change', (e) => { e.stopPropagation(); wrap(`%(${color.value})[`, ']', 'טקסט צבעוני'); });
+  color.addEventListener('input', (e) => e.stopPropagation());
+
+  let root;
+  const showPreview = (on) => {
+    root.classList.toggle('no-preview', !on);
+    localStorage.setItem('preview', on ? '1' : '0');
+  };
+
+  const tools = h('div', { class: 'editor-tools', role: 'toolbar', 'aria-label': 'עיצוב' },
+    button('מודגש', h('b', null, 'B'), () => wrap('**', '**', 'טקסט מודגש')),
+    button('נטוי', h('i', null, 'I'), () => wrap('*', '*', 'טקסט נטוי')),
+    button('כותרת', h('b', null, 'H'), () => lines('## ', '', 'כותרת')),
+    button('קו חוצה', h('s', null, 'S'), () => wrap('~~', '~~', 'קו חוצה')),
+    tool('list', 'רשימה', () => lines('- ', '', 'פריט')),
+    tool('numbers', 'רשימה ממוספרת', () => lines('1. ', '', 'פריט')),
+    tool('quote', 'ציטוט', () => lines('> ', '', 'ציטוט')),
+    tool('code', 'קוד', () => (area.value.slice(area.selectionStart, area.selectionEnd).includes('\n') || area.selectionStart === area.selectionEnd
+      ? block('```\n', '\n```', 'קוד') : wrap('`', '`', 'קוד'))),
+    tool('link', 'קישור', () => { const url = address('כתובת הקישור'); if (url) wrap('[', `](${url})`, 'טקסט הקישור'); }),
+    tool('image', 'תמונה מקישור', () => { const url = address('כתובת התמונה'); if (url) wrap('![', `](${url})`, 'תיאור התמונה'); }),
+    color,
+    tool('right', 'יישור לימין', () => lines('', '-|', 'טקסט')),
+    tool('center', 'מרכוז', () => lines('|-', '-|', 'טקסט')),
+    tool('left', 'יישור לשמאל', () => lines('|-', '', 'טקסט')),
+    tool('justify', 'יישור לשני הצדדים', () => lines('|=', '=|', 'טקסט')),
+    tool('spoiler', 'ספוילר', () => wrap('||', '||', 'ספוילר')),
+    tool('emoji', 'אימוג\'י', () => openPanel('emoji', EMOJIS.map((e) => h('button', { type: 'button', class: 'tool', onclick: () => {
+      replace(e, area.selectionStart, area.selectionEnd, e.length, e.length);
+      panel.hidden = true;
+    } }, e)))),
+    h('span', { class: 'spacer' }),
+    tool('expand', 'מסך מלא', () => root.classList.toggle('full')),
+    tool('eye', 'תצוגה מקדימה', () => showPreview(root.classList.contains('no-preview'))),
+    tool('help', 'עזרה', () => openPanel('help', HELP.map(([syntax, meaning]) => h('div', null, h('code', { dir: 'auto' }, syntax), ` ${meaning}`)))),
+  );
+
+  root = h('div', { class: `editor${localStorage.getItem('preview') === '0' ? ' no-preview' : ''}` },
+    tools, panel, h('div', { class: 'editor-panes' }, area, preview));
+  area.addEventListener('input', draw);
+  area.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    if (e.code === 'KeyB') { e.preventDefault(); wrap('**', '**', 'טקסט מודגש'); }
+    if (e.code === 'KeyI') { e.preventDefault(); wrap('*', '*', 'טקסט נטוי'); }
+    if (e.key === 'Enter') { e.preventDefault(); area.form.querySelector('.send-button').click(); }
+  });
+  root.addEventListener('keydown', (e) => { if (e.key === 'Escape') { panel.hidden = true; root.classList.remove('full'); } });
+  draw();
+  return root;
+}

@@ -70,7 +70,41 @@ button.stat:hover { background: var(--blue-soft); }
 
 .post { display: flex; gap: 14px; border-bottom: 1px solid var(--line); padding: 16px 0; }
 .post .content { flex: 1; min-width: 0; }
-.body { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; }
+.body { overflow-wrap: anywhere; margin: 8px 0; }
+.body p, .body ul, .body ol, .body blockquote, .body pre { margin: 0 0 10px; }
+.body h3, .body h4, .body h5 { margin: 14px 0 6px; }
+.body img { max-width: 100%; max-height: 500px; }
+.body blockquote { border-right: 4px solid var(--line); padding: 2px 12px; color: var(--muted); }
+code { font-family: Consolas, monospace; background: #eef0f2; border-radius: 4px; padding: 0 4px; }
+pre { background: #272822; color: #f8f8f2; border-radius: 6px; padding: 12px; overflow-x: auto; text-align: left; }
+pre code { background: none; padding: 0; }
+.spoiler { border: 0; border-radius: 6px; background: var(--blue); color: #fff; padding: 2px 10px; }
+.spoiled { background: #eef0f2; border-radius: 4px; padding: 0 6px; margin-right: 6px; }
+
+.editor { border: 1px solid #cfd4da; border-radius: 8px; background: #fbfbfc; }
+.editor-tools { display: flex; flex-wrap: wrap; gap: 2px; align-items: center; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+.editor-tools .spacer { flex: 1; }
+.tool { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border: 0; border-radius: 6px; background: none; color: var(--muted); font-size: 16px; }
+.tool:hover { background: #eceef0; color: var(--text); }
+form.stack input.tool.color { width: 32px; padding: 6px; border: 0; background: none; cursor: pointer; }
+.editor-panel { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 8px 10px; border-bottom: 1px solid var(--line); background: #fff; font-size: 13px; }
+.editor-panes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.no-preview .editor-panes { grid-template-columns: minmax(0, 1fr); }
+.no-preview .editor-preview { display: none; }
+form.stack textarea.editor-area { border: 0; border-radius: 0 0 8px 8px; min-height: 180px; }
+.editor-preview { padding: 4px 12px; border-right: 1px solid var(--line); max-height: 420px; overflow-y: auto; }
+.editor.full { position: fixed; inset: 0; z-index: 25; border-radius: 0; display: flex; flex-direction: column; background: #fff; }
+.editor.full .editor-panes { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); }
+form.stack .editor.full textarea.editor-area { height: 100%; resize: none; }
+.editor.full .editor-preview { max-height: none; }
+.composer-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+form.stack .composer-head select { width: auto; }
+form.stack .composer-head input { flex: 1; width: auto; min-width: 200px; }
+form.collapsed > :not(.composer-head, .error) { display: none; }
+@media (max-width: 700px) {
+  .editor-panes { grid-template-columns: minmax(0, 1fr); }
+  .editor-preview { border-right: 0; border-top: 1px solid var(--line); max-height: 260px; }
+}
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .box { border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin: 12px 0; background: #fbfbfc; overflow-wrap: anywhere; }
 .box.done { border-color: #a9dfba; background: #f1fbf4; }

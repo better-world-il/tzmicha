@@ -70,16 +70,6 @@ function ago(time) {
   return relative.format(Math.round(seconds / size), unit);
 }
 
-// טקסט של משתמשים: קישורים ותיוגי @שם הופכים ללחיצים
-function richText(value) {
-  const parts = value.split(/(https?:\/\/[^\s<>"]+|@[\p{L}\p{N}_-]{2,20})/gu);
-  return h('div', { class: 'body' }, parts.map((part, i) => {
-    if (i % 2 === 0) return part;
-    if (part.startsWith('@')) return h('a', { href: `#/user/${encodeURIComponent(part.slice(1))}` }, part);
-    return h('a', { href: part, target: '_blank', rel: 'noopener noreferrer nofollow' }, part);
-  }));
-}
-
 function toast(message) {
   const box = $('toast');
   box.textContent = message;
@@ -253,7 +243,7 @@ function topicRow(topic) {
       h('div', { class: 'meta' }, userLink(topic.author), h('span', null, ago(topic.createdAt)), topic.type === 'dev' ? h('span', null, 'פיתוח') : null)),
     likeButton, stat(topic.replies, 'תגובות'), stat(topic.views, 'צפיות'),
     h('div', { class: 'preview' }, topic.lastReplyBy
-      ? [h('b', null, `${topic.lastReplyBy}: `), topic.lastReply] : 'אין תגובות'));
+      ? [h('b', null, `${topic.lastReplyBy}: `), plainText(topic.lastReply)] : 'אין תגובות'));
 }
 
 function hashFor(path, params) {
@@ -347,7 +337,7 @@ async function topicView(id) {
         localStorage.removeItem(`reply:${id}`);
         await render();
       });
-    } }, replyBox, h('div', null, h('button', { class: 'btn primary' }, 'פרסום תגובה')))
+    } }, editor(replyBox), h('div', null, h('button', { class: 'btn primary send-button' }, 'פרסום תגובה')))
       : h('div', { class: 'box' }, h('a', { href: '#/login' }, 'התחבר'), ' כדי להגיב'),
   ];
 }
@@ -402,13 +392,24 @@ async function editorView(params, editId) {
         }
       },
     },
-    ideaSelect ? h('label', null, 'הרעיון', ideaSelect, moreIdeas) : null,
-    h('label', null, 'כותרת', h('input', { name: 'title', required: true, minlength: 4, maxlength: 120, value: draft.title || '' })),
-    h('label', null, 'סוג', h('select', { name: 'tag', value: draft.tag || TAGS[0] }, TAGS.map((t) => h('option', { value: t }, t)))),
-    type === 'dev' ? h('label', null, 'קישור לתוכנה', h('input', { name: 'link', type: 'url', dir: 'ltr', required: true, maxlength: 500, placeholder: 'https://', value: draft.link || '' })) : null,
-    h('label', null, type === 'dev' ? 'מה פיתחת ואיך משתמשים' : 'תאר את הרעיון', h('textarea', { name: 'body', required: true, minlength: 10, maxlength: 8000, rows: 8 }, draft.body || '')),
+    h('div', { class: 'composer-head' },
+      h('select', { name: 'tag', value: draft.tag || TAGS[0], 'aria-label': 'סוג הנושא' }, TAGS.map((t) => h('option', { value: t }, t))),
+      h('input', { name: 'title', required: true, minlength: 4, maxlength: 120, value: draft.title || '', placeholder: 'הכניסו את כותרת הנושא כאן...', 'aria-label': 'כותרת' }),
+      h('button', { type: 'button', class: 'btn', onclick: (e) => {
+        const form = e.currentTarget.form;
+        e.currentTarget.textContent = form.classList.toggle('collapsed') ? 'הצגה' : 'הסתרה';
+      } }, 'הסתרה'),
+      h('button', { type: 'button', class: 'btn', onclick: () => {
+        if (!confirm(old ? 'לבטל את השינויים?' : 'לבטל ולמחוק את הטיוטה?')) return;
+        if (!old) localStorage.removeItem(draftKey);
+        location.hash = old ? `#/topic/${editId}` : type === 'dev' ? '#/dev' : '#/ideas';
+      } }, 'ביטול'),
+      h('button', { class: 'btn primary send-button', onclick: (e) => e.currentTarget.form.classList.remove('collapsed') }, old ? 'שמירה' : 'שליחה')),
     error,
-    h('div', null, h('button', { class: 'btn primary' }, old ? 'שמירה' : 'פרסום'))),
+    ideaSelect ? h('label', null, 'הרעיון', ideaSelect, moreIdeas) : null,
+    type === 'dev' ? h('label', null, 'קישור לתוכנה', h('input', { name: 'link', type: 'url', dir: 'ltr', required: true, maxlength: 500, placeholder: 'https://', value: draft.link || '' })) : null,
+    editor(h('textarea', { name: 'body', required: true, minlength: 10, maxlength: 8000, rows: 14, 'aria-label': 'תוכן',
+      placeholder: type === 'dev' ? 'מה פיתחת ואיך משתמשים בזה...' : 'כתבו את תוכן הרעיון כאן...' }, draft.body || ''))),
   ];
 }
 
@@ -640,8 +641,8 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('popup')
 window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); });
 setInterval(() => { if (API && state.user && !document.hidden) refreshMe().catch(() => {}); }, 60000);
 
-(async () => {
+window.addEventListener('DOMContentLoaded', async () => {
   drawSidebars();
   if (API) await refreshMe().catch(() => {});
   render();
-})();
+});
