@@ -97,6 +97,8 @@ form.stack textarea.editor-area { border: 0; border-radius: 0 0 8px 8px; min-hei
 .editor.full .editor-panes { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); }
 form.stack .editor.full textarea.editor-area { height: 100%; resize: none; }
 .editor.full .editor-preview { max-height: none; }
+.reply-arrow { color: var(--blue); }
+.reply-composer { position: sticky; bottom: 0; z-index: 10; background: #fff; padding: 10px 0; max-height: 80vh; overflow-y: auto; box-shadow: 0 -8px 16px -12px rgba(0, 0, 0, .25); }
 .composer-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 form.stack .composer-head select { width: auto; }
 form.stack .composer-head input { flex: 1; width: auto; min-width: 200px; }

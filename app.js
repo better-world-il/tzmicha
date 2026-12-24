@@ -37,6 +37,7 @@ const ICONS = {
   chat: 'M21 11.5a8.4 8.4 0 0 1-9 8.4L3 21l1.6-4.5A8.4 8.4 0 1 1 21 11.5z',
   search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16M21 21l-4.3-4.3',
   login: 'M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3',
+  reply: 'M9 17l-5-5 5-5M4 12h11a5 5 0 0 1 5 5v2',
   logout: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
 };
 
@@ -310,8 +311,37 @@ async function topicView(id) {
   replyBox.value = localStorage.getItem(`reply:${id}`) || '';
   replyBox.addEventListener('input', () => localStorage.setItem(`reply:${id}`, replyBox.value));
 
+  // כתיבת תשובה נפתחת רק בלחיצה על "תגובה" או על חץ התגובה שליד הודעה
+  let composer = null;
+  const openReply = (author) => {
+    if (!requireLogin()) return;
+    composer.hidden = false;
+    const mention = author && author !== state.user.username ? `@${author} ` : '';
+    if (mention && !replyBox.value.includes(mention.trim())) {
+      replyBox.value = replyBox.value ? `${replyBox.value.trimEnd()}\n${mention}` : mention;
+    }
+    replyBox.dispatchEvent(new Event('input', { bubbles: true }));
+    replyBox.focus();
+    replyBox.setSelectionRange(replyBox.value.length, replyBox.value.length);
+  };
+  const replyArrow = (author) => h('button', { type: 'button', class: 'tool reply-arrow', title: 'תגובה', 'aria-label': `תגובה ל${author}`, onclick: () => openReply(author) }, icon('reply'));
+  if (state.user) {
+    composer = h('form', { class: 'stack reply-composer', hidden: true, onsubmit: (e) => {
+      e.preventDefault();
+      act(e.submitter, async () => {
+        await api(`topics/${id}/replies`, { method: 'POST', body: { body: replyBox.value } });
+        localStorage.removeItem(`reply:${id}`);
+        await render();
+      });
+    } }, editor(replyBox), h('div', { class: 'actions' },
+      h('button', { class: 'btn primary send-button' }, 'פרסום תגובה'),
+      // הטיוטה נשמרת גם אחרי סגירה
+      h('button', { type: 'button', class: 'btn', onclick: () => { composer.hidden = true; } }, 'סגירה')));
+  }
+
   return [
     h('h1', null, tagBadge(topic.tag), developments.length ? h('span', { class: 'tag done' }, 'פותח') : null, topic.title),
+    h('div', { class: 'toolbar' }, h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'btn primary', onclick: () => openReply() }, 'תגובה')),
     idea ? h('div', { class: 'box' }, 'פותח לפי הרעיון: ', h('a', { href: `#/topic/${idea.id}` }, idea.title)) : null,
     developments.length ? h('div', { class: 'box done' }, h('b', null, 'הרעיון הזה פותח!'), developments.map((d) =>
       h('div', null, h('a', { href: `#/topic/${d.id}` }, d.title), ' · מאת ', userLink(d.author)))) : null,
@@ -321,7 +351,7 @@ async function topicView(id) {
       richText(topic.body),
       topic.link ? h('p', null, h('a', { class: 'btn primary', href: topic.link, target: '_blank', rel: 'noopener noreferrer nofollow' }, 'לתוכנה'),
         h('span', { class: 'hint', dir: 'ltr', style: 'display:block' }, topic.link)) : null,
-      h('div', { class: 'actions' }, likeButton,
+      h('div', { class: 'actions' }, replyArrow(topic.author), likeButton,
         topic.type === 'idea' ? h('a', { class: 'btn', href: `#/new?type=dev&idea=${topic.id}` }, 'פיתחתי את זה') : null,
         mine(topic.author) ? h('a', { class: 'btn link', href: `#/edit/${topic.id}` }, 'עריכה') : null,
         mine(topic.author) ? remove(`topics/${topic.id}`, 'למחוק את הנושא?', () => { location.hash = topic.type === 'dev' ? '#/dev' : '#/ideas'; }) : null))),
@@ -329,16 +359,9 @@ async function topicView(id) {
     replies.map((r) => h('article', { class: 'post' }, avatar(r.author), h('div', { class: 'content' },
       h('div', { class: 'meta' }, userLink(r.author), h('span', null, ago(r.createdAt)),
         mine(r.author) ? remove(`replies/${r.id}`, 'למחוק את התגובה?', render) : null),
-      richText(r.body)))),
-    state.user ? h('form', { class: 'stack', onsubmit: (e) => {
-      e.preventDefault();
-      act(e.submitter, async () => {
-        await api(`topics/${id}/replies`, { method: 'POST', body: { body: replyBox.value } });
-        localStorage.removeItem(`reply:${id}`);
-        await render();
-      });
-    } }, editor(replyBox), h('div', null, h('button', { class: 'btn primary send-button' }, 'פרסום תגובה')))
-      : h('div', { class: 'box' }, h('a', { href: '#/login' }, 'התחבר'), ' כדי להגיב'),
+      richText(r.body),
+      h('div', { class: 'actions' }, replyArrow(r.author))))),
+    composer,
   ];
 }
 
