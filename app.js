@@ -534,7 +534,7 @@ function loginView() {
   } });
   const draw = () => {
     const register = mode === 'register';
-    form.replaceChildren(
+    form.replaceChildren(...[
       h('h1', null, register ? 'הרשמה' : 'כניסה'),
       h('label', null, 'שם משתמש', h('input', { name: 'username', required: true, minlength: 2, maxlength: 20, autocomplete: 'username' })),
       h('label', null, 'סיסמה', h('input', { name: 'password', type: 'password', required: true, minlength: 6, autocomplete: register ? 'new-password' : 'current-password' })),
@@ -543,7 +543,7 @@ function loginView() {
       h('button', { class: 'btn primary' }, register ? 'הרשמה' : 'כניסה'),
       h('button', { type: 'button', class: 'btn link', onclick: () => { mode = register ? 'login' : 'register'; error.textContent = ''; draw(); } },
         register ? 'יש לי כבר חשבון' : 'אין לי חשבון, להרשמה'),
-    );
+    ].filter(Boolean));
   };
   draw();
   return [form];
