@@ -35,10 +35,12 @@ const SCHEMA = [
     target_id INTEGER NOT NULL, topic_id INTEGER NOT NULL, reason TEXT NOT NULL, details TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'open', handled_by INTEGER, handled_at INTEGER, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS reports_open ON reports (status, kind, target_id)`,
+  `CREATE TABLE IF NOT EXISTS images (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL UNIQUE,
+    sha TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL)`,
 ];
 
 // עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
@@ -491,6 +493,86 @@ async function saveSettings(env, body) {
   return allSettings(env);
 }
 
+/* ---------- תמונות ---------- */
+
+// התמונות נשמרות במאגר פרטי ב-GitHub, והשרת מגיש אותן. כך תמונה שנמחקה לא נשארת גלויה בהיסטוריה.
+const imagesOn = (env) => !!(env.GITHUB_TOKEN && env.IMAGES_REPO);
+const IMAGE_TYPES = { jpg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp' };
+const IMAGE_NAME = /^[a-f0-9]{24}\.(jpg|png|gif|webp)$/;
+const MAX_IMAGE_CHARS = 1500000; // בערך 1.1MB אחרי פענוח base64
+
+const github = (env, name, init = {}) => fetch(`https://api.github.com/repos/${env.IMAGES_REPO}/contents/${name}`, {
+  ...init,
+  headers: {
+    Authorization: `Bearer ${env.GITHUB_TOKEN}`, 'User-Agent': 'tzmicha-forum',
+    Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...init.headers,
+  },
+});
+
+// מזהה את הסוג לפי תחילת הקובץ, ולא לפי מה שהדפדפן הצהיר
+function imageExtension(data) {
+  let head;
+  try { head = atob(data.slice(0, 16)); } catch { return null; }
+  if (head.startsWith('\xFF\xD8\xFF')) return 'jpg';
+  if (head.startsWith('\x89PNG\r\n\x1a\n')) return 'png';
+  if (head.startsWith('GIF87a') || head.startsWith('GIF89a')) return 'gif';
+  if (head.startsWith('RIFF') && head.slice(8, 12) === 'WEBP') return 'webp';
+  return null;
+}
+
+async function uploadImage(env, request, me, origin) {
+  if (!imagesOn(env)) fail(503, 'העלאת תמונות עוד לא הופעלה');
+  await limit(env, `image:${me.id}`, 20, 60);
+  await limit(env, `image-day:${me.id}`, 60, 1440);
+  const data = await request.text();
+  if (data.length > MAX_IMAGE_CHARS) fail(413, 'התמונה גדולה מדי');
+  const extension = imageExtension(data);
+  if (!extension || /[^A-Za-z0-9+/=]/.test(data)) fail(400, 'אפשר להעלות רק תמונות');
+  const name = `${[...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('')}.${extension}`;
+  let response;
+  // שתי שמירות באותו רגע מתנגשות ב-GitHub, ולכן מנסים שוב
+  for (let attempt = 0; attempt < 3; attempt++) {
+    response = await github(env, name, { method: 'PUT', body: `{"message":"image","content":"${data}"}` });
+    if (response.status !== 409) break;
+  }
+  if (!response.ok) {
+    console.error('github upload', response.status);
+    fail(502, [401, 403, 404].includes(response.status) ? 'מפתח הגישה ל-GitHub לא תקין או בלי הרשאה למאגר התמונות' : 'שמירת התמונה נכשלה. נסו שוב');
+  }
+  const saved = await response.json();
+  await run(env, 'INSERT INTO images (user_id, name, sha, size, created_at) VALUES (?, ?, ?, ?, ?)',
+    me.id, name, saved.content.sha, saved.content.size || Math.floor(data.length * 0.75), Date.now());
+  return { url: `${origin}/api/img/${name}` };
+}
+
+async function serveImage(env, name) {
+  if (!IMAGE_NAME.test(name) || !imagesOn(env) || !(await one(env, 'SELECT 1 AS x FROM images WHERE name = ?', name))) fail(404, 'התמונה לא נמצאה');
+  const response = await github(env, name, { headers: { Accept: 'application/vnd.github.raw+json' } });
+  if (!response.ok) fail(response.status === 404 ? 404 : 502, 'התמונה לא זמינה כרגע');
+  return new Response(response.body, { headers: {
+    'Content-Type': IMAGE_TYPES[name.split('.')[1]], 'Cache-Control': 'public, max-age=86400',
+    'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'", 'Cross-Origin-Resource-Policy': 'cross-origin',
+  } });
+}
+
+async function deleteImage(env, name, me) {
+  const image = await one(env, 'SELECT user_id, sha FROM images WHERE name = ?', name);
+  if (!image) fail(404, 'התמונה לא נמצאה');
+  if (image.user_id !== me.id && !isStaff(me)) fail(403, 'אפשר למחוק רק תמונה שלך');
+  if (!imagesOn(env)) fail(503, 'העלאת תמונות לא פעילה');
+  const response = await github(env, name, { method: 'DELETE', body: JSON.stringify({ message: 'delete image', sha: image.sha }) });
+  if (!response.ok && response.status !== 404) fail(502, 'המחיקה נכשלה. נסו שוב');
+  await run(env, 'DELETE FROM images WHERE name = ?', name);
+  return { ok: true };
+}
+
+async function adminImages(env, url) {
+  const page = Math.max(0, parseInt(url.searchParams.get('page'), 10) || 0);
+  const rows = await all(env, `SELECT i.name, i.size, i.created_at AS createdAt, u.username
+    FROM images i JOIN users u ON u.id = i.user_id ORDER BY i.id DESC LIMIT 25 OFFSET ?`, page * 24);
+  return { configured: imagesOn(env), images: rows.slice(0, 24).map((r) => ({ ...r, url: `${url.origin}/api/img/${r.name}` })), more: rows.length > 24 };
+}
+
 async function route(env, request, url) {
   const method = request.method;
   const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
@@ -553,10 +635,19 @@ async function route(env, request, url) {
       (SELECT COUNT(*) FROM notifications n JOIN topics t ON t.id = n.topic_id WHERE n.user_id = ? AND n.is_read = 0 AND t.deleted = 0) AS n,
       (SELECT COUNT(*) FROM messages WHERE to_id = ? AND is_read = 0) AS m`, me.id, me.id);
     return {
-      user: publicUser(me), unreadNotifications: row.n, unreadMessages: row.m, banner,
+      user: publicUser(me), unreadNotifications: row.n, unreadMessages: row.m, banner, images: imagesOn(env),
       warnings: await all(env, 'SELECT id, reason, created_at AS createdAt FROM warnings WHERE user_id = ? AND seen = 0 ORDER BY id LIMIT 10', me.id),
       openReports: isStaff(me) ? await openReportCount(env) : 0,
     };
+  }
+
+  if (method === 'POST' && section === 'images') {
+    needUser();
+    return uploadImage(env, request, me, url.origin);
+  }
+  if (method === 'DELETE' && section === 'img') {
+    needUser();
+    return deleteImage(env, arg || '', me);
   }
 
   if (method === 'GET' && section === 'site') return { rules: await getSetting(env, 'rules', DEFAULT_RULES) };
@@ -579,6 +670,7 @@ async function route(env, request, url) {
     if (method === 'GET' && arg === 'reports') return listReports(env);
     if (method === 'POST' && arg === 'reports') return handleReport(env, await readBody(), me);
     if (method === 'GET' && arg === 'trash') return listTrash(env);
+    if (method === 'GET' && arg === 'images') return adminImages(env, url);
     if (arg === 'settings') {
       needAdmin();
       if (method === 'GET') return allSettings(env);
@@ -765,6 +857,7 @@ export default {
       }
       const url = new URL(request.url);
       if (url.pathname === '/api/yemot') return await yemotCall(env, request, url);
+      if (request.method === 'GET' && url.pathname.startsWith('/api/img/')) return await serveImage(env, url.pathname.slice('/api/img/'.length));
       return reply(await route(env, request, url));
     } catch (error) {
       if (error instanceof HttpError) return reply({ error: error.message }, error.status);
