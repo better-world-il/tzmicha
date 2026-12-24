@@ -226,6 +226,7 @@ async function route(env, request, url) {
 
   if (method === 'POST' && section === 'register') {
     const { username, key } = authInput(await readBody());
+    if (username.length < 3 || username.length > 16) fail(400, 'שם משתמש: בין 3 ל-16 תווים');
     await limit(env, `register:${await sha256(ip)}`, 10, 60);
     if (await one(env, 'SELECT 1 AS x FROM users WHERE username = ?', username)) fail(409, 'שם המשתמש תפוס');
     const salt = randomHex(16);
