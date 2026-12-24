@@ -509,7 +509,23 @@ async function chatView(name) {
 
 /* ---------- כניסה וחוקים ---------- */
 
-function loginView() {
+// אזור אימות הטלפון בטופס ההרשמה: מתקשרים, שומעים קוד ומקלידים אותו כאן
+function phoneSection(callTo) {
+  const input = h('input', { name: 'phone', type: 'tel', inputmode: 'tel', dir: 'ltr', maxlength: 15, placeholder: 'מספר הטלפון שלכם', 'aria-label': 'טלפון' });
+  const code = h('input', { name: 'code', inputmode: 'numeric', dir: 'ltr', maxlength: 4, autocomplete: 'one-time-code', placeholder: 'הקוד ששמעתם', 'aria-label': 'קוד אימות' });
+  const element = h('div', { class: 'phone' }, h('b', null, 'טלפון'),
+    h('div', { class: 'box done' },
+      h('div', null, 'ההרשמה דורשת אימות טלפון, כדי לשמור על אמינות המשתמשים. המספר משמש לאימות בלבד ולא נשמר כפי שהוא.'),
+      h('div', null, 'התקשרו מהטלפון שלכם אל:'),
+      h('a', { class: 'call', href: `tel:${callTo}`, dir: 'ltr' }, callTo),
+      h('div', null, 'המערכת תקריא לכם קוד בן 4 ספרות. כתבו כאן את המספר ואת הקוד.')),
+    input, code);
+  return { element, values: () => ({ phone: input.value, code: code.value.trim() }) };
+}
+
+async function loginView() {
+  const { phoneRequired, callTo } = await api('signup').catch(() => ({ phoneRequired: false }));
+  const phone = phoneRequired ? phoneSection(callTo) : null;
   const error = h('div', { class: 'error', role: 'alert' });
   let mode = 'login';
   const form = h('form', { class: 'stack narrow', onsubmit: async (e) => {
@@ -520,9 +536,12 @@ function loginView() {
     error.textContent = '';
     if (password.length < 6) { error.textContent = 'הסיסמה צריכה לפחות 6 תווים'; return; }
     if (mode === 'register' && password !== form.elements.confirm.value) { error.textContent = 'שתי הסיסמאות לא זהות'; return; }
+    if (mode === 'register' && phone && !(phone.values().phone && phone.values().code)) { error.textContent = 'צריך למלא מספר טלפון ואת הקוד ששמעתם בשיחה'; return; }
     button.disabled = true;
     try {
-      const data = await api(mode, { method: 'POST', body: { username, key: await passwordKey(username, password) } });
+      const body = { username, key: await passwordKey(username, password) };
+      if (mode === 'register' && phone) Object.assign(body, phone.values());
+      const data = await api(mode, { method: 'POST', body });
       localStorage.setItem('token', data.token);
       await refreshMe();
       const back = sessionStorage.getItem('returnTo');
@@ -543,6 +562,7 @@ function loginView() {
       field('סיסמה', register ? 'לפחות 6 תווים. אין שחזור סיסמה, אז כדאי לרשום אותה במקום בטוח.' : null,
         { name: 'password', type: 'password', placeholder: 'הכניסו סיסמה', minlength: 6, autocomplete: register ? 'new-password' : 'current-password' }),
       register ? field('אימות סיסמה', null, { name: 'confirm', type: 'password', placeholder: 'אימות סיסמה', autocomplete: 'new-password' }) : null,
+      register && phone ? phone.element : null,
       error,
       h('button', { class: 'btn primary' }, register ? 'הרשמו עכשיו' : 'כניסה'),
       h('div', { class: 'switch' }, register ? 'כבר יש לכם חשבון?' : 'אין לכם חשבון?'),

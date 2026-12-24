@@ -43,6 +43,27 @@ apiUrl: 'https://tzmicha.השם-שלך.workers.dev',
 
 מומלץ: ב-Cloudflare, בעמוד ה-Worker, תחת `Settings` ואז `Variables and Secrets`, מוסיפים משתנה `ALLOWED_ORIGIN` עם הערך `https://השם-שלך.github.io` (בלי `/` ובלי שם המאגר).
 
+## אימות טלפון (לא חובה)
+
+הנרשם מתקשר לקו שלכם בימות המשיח, שומע קוד בן 4 ספרות ומקליד אותו באתר. המערכת לא מחייגת לאף אחד.
+
+**ב-Cloudflare:** בעמוד ה-Worker, תחת `Settings` ואז `Variables and Secrets`, מוסיפים שני משתנים מסוג `Secret`:
+
+- `VERIFY_PHONE`: מספר הטלפון של המערכת בימות המשיח.
+- `YEMOT_SECRET`: סיסמה ארוכה שאתם ממציאים, באותיות באנגלית ובספרות. לא משנים אותה אחר כך, אחרת אותו טלפון יוכל להירשם שוב.
+
+**בימות המשיח:** בקובץ `ext.ini` של השלוחה הראשית כותבים:
+
+```ini
+type=api
+api_link=https://tzmicha.השם-שלך.workers.dev/api/yemot
+api_url_post=yes
+api_add_0=key=אותה-סיסמה
+api_hangup_send=no
+```
+
+כל עוד שני המשתנים לא מוגדרים, ההרשמה עובדת בלי אימות טלפון.
+
 ## טוב לדעת
 
 - **סינון אינטרנט:** צריך ש-`github.io` ו-`workers.dev` יהיו פתוחים אצל הגולשים.

@@ -81,6 +81,9 @@ form.stack input, form.stack textarea, form.stack select { border: 1px solid #cf
 textarea { resize: vertical; min-height: 110px; }
 .narrow { max-width: 380px; margin: 20px auto; }
 .narrow h1 { text-align: center; }
+.phone { display: flex; flex-direction: column; gap: 6px; }
+.phone .box { margin: 0; text-align: center; }
+.call { display: block; font-size: 26px; font-weight: 700; }
 .switch { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 18px; }
 .hint { color: var(--muted); font-size: 13px; font-weight: 400; }
 .error { color: #b3261e; font-weight: 600; }
