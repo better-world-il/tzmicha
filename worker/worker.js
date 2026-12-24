@@ -27,6 +27,26 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS rate_k ON rate (k, created_at)`,
   `CREATE TABLE IF NOT EXISTS phone_codes (phone_hash TEXT PRIMARY KEY, code TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS user_phones (phone_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS warnings (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, by_id INTEGER NOT NULL,
+    reason TEXT NOT NULL, seen INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS warnings_user ON warnings (user_id, seen)`,
+  `CREATE TABLE IF NOT EXISTS reports (id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_id INTEGER NOT NULL, kind TEXT NOT NULL,
+    target_id INTEGER NOT NULL, topic_id INTEGER NOT NULL, reason TEXT NOT NULL, details TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open', handled_by INTEGER, handled_at INTEGER, created_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS reports_open ON reports (status, kind, target_id)`,
+];
+
+// עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
+const SCHEMA_VERSION = 2;
+const MIGRATIONS = [
+  'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
+  "ALTER TABLE users ADD COLUMN block_reason TEXT NOT NULL DEFAULT ''",
+  'ALTER TABLE topics ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE topics ADD COLUMN locked INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE topics ADD COLUMN deleted_at INTEGER',
+  'ALTER TABLE topics ADD COLUMN deleted_by INTEGER',
 ];
 
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
@@ -40,7 +60,7 @@ class HttpError extends Error {
 }
 const fail = (status, message) => { throw new HttpError(status, message); };
 
-const q = (env, sql, ...args) => env.DB.prepare(sql).bind(...args);
+const q = (env, sql, ...args) => (args.length ? env.DB.prepare(sql).bind(...args) : env.DB.prepare(sql));
 const all = async (env, sql, ...args) => (await q(env, sql, ...args).all()).results;
 const one = (env, sql, ...args) => q(env, sql, ...args).first();
 const run = (env, sql, ...args) => q(env, sql, ...args).run();
@@ -72,14 +92,35 @@ async function limit(env, key, max, minutes) {
   if (Math.random() < 0.01) await run(env, 'DELETE FROM rate WHERE created_at < ?', now - 86400000);
 }
 
-const publicUser = (u) => u && ({ username: u.username, isAdmin: !!u.is_admin });
+const publicUser = (u) => u && ({ username: u.username, isAdmin: !!u.is_admin, isMod: !!u.is_mod });
+// צוות הניהול: מנהלים ומנחים
+const isStaff = (u) => !!u && !!(u.is_admin || u.is_mod);
+// חסימה עם blocked_until = 0 היא ללא הגבלת זמן
+const isBlocked = (u) => !!u.blocked && (!u.blocked_until || u.blocked_until > Date.now());
+
+function blockMessage(u) {
+  const until = u.blocked_until ? ` עד ${new Date(u.blocked_until).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem' })}` : '';
+  return `המשתמש חסום${until}${u.block_reason ? `. הסיבה: ${u.block_reason}` : ''}`;
+}
+
+async function prepareDatabase(env) {
+  // בדרך כלל מספיקה שאילתה אחת. בהתקנה חדשה הטבלה עוד לא קיימת.
+  const current = await one(env, "SELECT v FROM settings WHERE k = 'schema'").catch(() => null);
+  if (Number(current?.v) >= SCHEMA_VERSION) return;
+  await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
+  for (const sql of MIGRATIONS) {
+    try { await run(env, sql); } catch (error) { if (!/duplicate column/i.test(String(error && error.message))) throw error; }
+  }
+  await run(env, "INSERT OR REPLACE INTO settings (k, v) VALUES ('schema', ?)", String(SCHEMA_VERSION));
+}
 const bearer = (request) => (request.headers.get('Authorization') || '').replace(/^Bearer /, '');
 
 async function currentUser(env, request) {
   const token = bearer(request);
   if (!token) return null;
-  return one(env, `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ? AND s.expires_at > ? AND u.blocked = 0`, await sha256(token), Date.now());
+  const user = await one(env, `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token_hash = ? AND s.expires_at > ?`, await sha256(token), Date.now());
+  return user && !isBlocked(user) ? user : null;
 }
 
 async function startSession(env, user) {
@@ -149,7 +190,7 @@ async function yemotCall(env, request, url) {
   return say(`t-קוד האימות שלכם הוא.d-${code}.t-שוב.d-${code}.t-הקלידו אותו באתר`);
 }
 
-const TOPIC_COLUMNS = `t.id, t.type, t.title, t.tag, t.link, t.idea_id AS ideaId, t.created_at AS createdAt, t.updated_at AS updatedAt,
+const TOPIC_COLUMNS = `t.id, t.type, t.title, t.tag, t.link, t.idea_id AS ideaId, t.pinned, t.locked, t.created_at AS createdAt, t.updated_at AS updatedAt,
   t.last_activity AS lastActivity, t.views, u.username AS author,
   (SELECT COUNT(*) FROM likes l WHERE l.topic_id = t.id) AS likes,
   (SELECT COUNT(*) FROM replies r WHERE r.topic_id = t.id AND r.deleted = 0) AS replies,
@@ -173,10 +214,12 @@ async function listTopics(env, params, me) {
   const order = { new: 't.created_at DESC', likes: 'likes DESC, t.created_at DESC', active: 't.last_activity DESC' }[params.get('sort')]
     || 't.last_activity DESC';
   const page = Math.max(0, parseInt(params.get('page'), 10) || 0);
+  // נושאים נעוצים בראש הרשימות, לא בחיפוש ולא בדף של משתמש
+  const pinned = !search && !params.get('user') ? 't.pinned DESC, ' : '';
   const rows = await all(env, `SELECT ${TOPIC_COLUMNS},
       (SELECT substr(r.body, 1, 120) FROM replies r WHERE r.topic_id = t.id AND r.deleted = 0 ORDER BY r.id DESC LIMIT 1) AS lastReply,
       (SELECT ru.username FROM replies r JOIN users ru ON ru.id = r.user_id WHERE r.topic_id = t.id AND r.deleted = 0 ORDER BY r.id DESC LIMIT 1) AS lastReplyBy
-    FROM topics t JOIN users u ON u.id = t.user_id WHERE ${where.join(' AND ')} ORDER BY ${order}, t.id DESC LIMIT ? OFFSET ?`,
+    FROM topics t JOIN users u ON u.id = t.user_id WHERE ${where.join(' AND ')} ORDER BY ${pinned}${order}, t.id DESC LIMIT ? OFFSET ?`,
     ...args, PAGE_SIZE + 1, page * PAGE_SIZE);
   return { topics: rows.slice(0, PAGE_SIZE), more: rows.length > PAGE_SIZE };
 }
@@ -210,6 +253,7 @@ async function createTopic(env, body, me) {
   const title = text(body.title, 'כותרת', 4, 120);
   const content = text(body.body, 'תוכן', 10, 8000);
   const tag = TAGS.includes(body.tag) ? body.tag : 'אחר';
+  await checkWords(env, title, content);
   let url = '';
   let idea = null;
   if (type === 'dev') {
@@ -246,7 +290,9 @@ async function toggleLike(env, id, me) {
 
 async function addReply(env, id, body, me) {
   const topic = await findTopic(env, id);
+  if (topic.locked && !isStaff(me)) fail(403, 'הנושא נעול לתגובות');
   const content = text(body.body, 'תגובה', 1, 4000);
+  await checkWords(env, content);
   await limit(env, `reply:${me.id}`, 30, 10);
   const now = Date.now();
   await run(env, 'INSERT INTO replies (topic_id, user_id, body, created_at) VALUES (?, ?, ?, ?)', id, me.id, content, now);
@@ -264,6 +310,187 @@ async function addReply(env, id, body, me) {
 const findUser = async (env, name) =>
   (await one(env, 'SELECT * FROM users WHERE username = ?', name || '')) || fail(404, 'המשתמש לא נמצא');
 
+/* ---------- ניהול ---------- */
+
+const REPORT_REASONS = ['ספאם או פרסומת', 'תוכן לא ראוי', 'פגיעה באדם', 'פרטים אישיים', 'תוכנה או קישור מזיקים', 'אחר'];
+const BLOCK_DAYS = [0, 1, 3, 7, 30]; // 0 = ללא הגבלת זמן
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_RULES = [
+  'כותבים בשפה נקייה ומכבדת.',
+  'כל רעיון בנושא נפרד, עם כותרת ברורה.',
+  'לפני שפותחים רעיון, מחפשים אם הוא כבר קיים. אם כן, עושים לו לייק.',
+  'מפרסמים רק תוכנה שפיתחתם או שיש לכם רשות לפרסם.',
+  'אסור לפרסם תוכנה מזיקה, או כזו שאוספת מידע בלי ידיעת המשתמש.',
+  'לא מפרסמים פרטים אישיים, שלכם או של אחרים.',
+  'מנהל הפורום רשאי למחוק תוכן ולחסום משתמשים.',
+];
+
+async function getSetting(env, key, fallback) {
+  const row = await one(env, 'SELECT v FROM settings WHERE k = ?', key);
+  if (!row) return fallback;
+  try { return JSON.parse(row.v); } catch { return fallback; }
+}
+const setSetting = (env, key, value) => run(env, 'INSERT OR REPLACE INTO settings (k, v) VALUES (?, ?)', key, JSON.stringify(value));
+
+// לפני ההשוואה מסירים ניקוד, תווים בלתי נראים וסימני עיצוב
+const bare = (value) => String(value).normalize('NFKC').toLowerCase()
+  .replace(/\u05BE/g, ' ').replace(/[\u0591-\u05C7\u200B-\u200F\u2060\uFEFF*~`|]/g, '');
+
+// המילה האסורה הראשונה שמופיעה בטקסט כמילה שלמה (גם עם אותיות כמו ו, ה, ב לפניה)
+async function bannedWord(env, value) {
+  const words = await getSetting(env, 'words', []);
+  const content = bare(value);
+  return words.find((word) => {
+    const pattern = bare(word).trim().split(/\s+/).map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
+    return pattern && new RegExp(`(?<![\\p{L}\\p{N}])[ובהלמשכ]{0,3}${pattern}(?![\\p{L}\\p{N}])`, 'u').test(content);
+  });
+}
+async function checkWords(env, ...values) {
+  const word = await bannedWord(env, values.join('\n'));
+  if (word) fail(400, `יש בטקסט מילה שאסורה בפורום: "${word}"`);
+}
+
+// לא על עצמך, לא על מנהל, ומנחה רק על משתמש רגיל
+function needAuthority(me, target) {
+  if (target.id === me.id) fail(400, 'אי אפשר לבצע את הפעולה על עצמך');
+  if (target.is_admin) fail(400, 'אי אפשר לבצע את הפעולה על מנהל. קודם מסירים ממנו את התפקיד');
+  if (target.is_mod && !me.is_admin) fail(403, 'רק מנהל יכול לפעול נגד מנחה');
+}
+
+const closeReports = (env, me, where, ...args) => run(env,
+  `UPDATE reports SET status = 'closed', handled_by = ?, handled_at = ? WHERE status = 'open' AND ${where}`, me.id, Date.now(), ...args);
+
+// מחיקת נושא מעבירה אותו לסל המיחזור. כשהכותב מוחק בעצמו, הדיווח נשאר לטיפול הצוות.
+async function removeTopic(env, id, me) {
+  await run(env, 'UPDATE topics SET deleted = 1, deleted_at = ?, deleted_by = ?, pinned = 0 WHERE id = ?', Date.now(), me.id, id);
+  await run(env, 'DELETE FROM notifications WHERE topic_id = ?', id);
+  if (isStaff(me)) await closeReports(env, me, 'topic_id = ?', id);
+}
+async function removeReply(env, id, me) {
+  await run(env, 'UPDATE replies SET deleted = 1 WHERE id = ?', id);
+  if (isStaff(me)) await closeReports(env, me, "kind = 'reply' AND target_id = ?", id);
+}
+
+async function addReport(env, body, me) {
+  const kind = body.kind === 'reply' ? 'reply' : 'topic';
+  const target = kind === 'reply'
+    ? await one(env, `SELECT r.id, r.user_id, r.topic_id FROM replies r JOIN topics t ON t.id = r.topic_id
+        WHERE r.id = ? AND r.deleted = 0 AND t.deleted = 0`, Number(body.id) || 0)
+    : await one(env, 'SELECT id, user_id, id AS topic_id FROM topics WHERE id = ? AND deleted = 0', Number(body.id) || 0);
+  if (!target) fail(404, 'התוכן לא נמצא');
+  if (target.user_id === me.id) fail(400, 'אי אפשר לדווח על תוכן שלך');
+  if (!REPORT_REASONS.includes(body.reason)) fail(400, 'צריך לבחור סיבה');
+  const open = await one(env, "SELECT 1 AS x FROM reports WHERE reporter_id = ? AND kind = ? AND target_id = ? AND status = 'open'",
+    me.id, kind, target.id);
+  if (open) return { ok: true };
+  await limit(env, `report:${me.id}`, 10, 60);
+  await run(env, 'INSERT INTO reports (reporter_id, kind, target_id, topic_id, reason, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    me.id, kind, target.id, target.topic_id, body.reason, String(body.details || '').trim().slice(0, 500), Date.now());
+  return { ok: true };
+}
+
+const openReportCount = async (env) =>
+  (await one(env, "SELECT COUNT(*) AS n FROM (SELECT DISTINCT kind, target_id FROM reports WHERE status = 'open')")).n;
+
+async function adminStats(env, url) {
+  // הפרש השעות של הדפדפן בדקות, כדי שהימים בגרף יהיו לפי השעון המקומי
+  const offset = Math.max(-840, Math.min(840, parseInt(url.searchParams.get('tz'), 10) || 0)) * 60;
+  const now = Date.now();
+  const unanswered = 't.deleted = 0 AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.topic_id = t.id AND r.deleted = 0)';
+  const counts = await one(env, `SELECT
+    (SELECT COUNT(*) FROM users) AS users,
+    (SELECT COUNT(*) FROM users WHERE created_at > ?) AS usersWeek,
+    (SELECT COUNT(*) FROM topics WHERE deleted = 0) AS topics,
+    (SELECT COUNT(*) FROM replies r JOIN topics t ON t.id = r.topic_id WHERE r.deleted = 0 AND t.deleted = 0) AS replies,
+    (SELECT COUNT(*) FROM topics t WHERE ${unanswered}) AS unanswered,
+    (SELECT COUNT(*) FROM users WHERE blocked = 1 AND (blocked_until = 0 OR blocked_until > ?)) AS blocked,
+    (SELECT COUNT(*) FROM topics WHERE deleted = 1) AS trash`, now - 7 * DAY_MS, now);
+  const daily = (table, filter) => all(env, `SELECT date(created_at / 1000 + ?, 'unixepoch') AS day, COUNT(*) AS n
+    FROM ${table} WHERE created_at > ? ${filter} GROUP BY day`, offset, now - 15 * DAY_MS);
+  return {
+    counts: { ...counts, reports: await openReportCount(env) },
+    daily: { users: await daily('users', ''), topics: await daily('topics', 'AND deleted = 0'), replies: await daily('replies', 'AND deleted = 0') },
+    newUsers: await all(env, 'SELECT username, created_at AS createdAt FROM users ORDER BY id DESC LIMIT 8'),
+    waiting: await all(env, `SELECT t.id, t.title, t.created_at AS createdAt FROM topics t WHERE ${unanswered} ORDER BY t.id DESC LIMIT 8`),
+  };
+}
+
+async function adminUsers(env, url) {
+  const search = (url.searchParams.get('q') || '').trim().slice(0, 20).replace(/[!%_]/g, '!$&');
+  const page = Math.max(0, parseInt(url.searchParams.get('page'), 10) || 0);
+  const rows = await all(env, `SELECT u.username, u.created_at AS createdAt, u.is_admin, u.is_mod, u.blocked, u.blocked_until, u.block_reason,
+      (SELECT COUNT(*) FROM topics t WHERE t.user_id = u.id AND t.deleted = 0) AS topics,
+      (SELECT COUNT(*) FROM replies r WHERE r.user_id = u.id AND r.deleted = 0) AS replies,
+      (SELECT COUNT(*) FROM warnings w WHERE w.user_id = u.id) AS warnings
+    FROM users u WHERE u.username LIKE ? ESCAPE '!' ORDER BY u.id DESC LIMIT 51 OFFSET ?`, `%${search}%`, page * 50);
+  return {
+    users: rows.slice(0, 50).map((u) => ({
+      username: u.username, createdAt: u.createdAt, isAdmin: !!u.is_admin, isMod: !!u.is_mod, blocked: isBlocked(u),
+      blockedUntil: u.blocked_until, blockReason: u.block_reason, topics: u.topics, replies: u.replies, warnings: u.warnings,
+    })),
+    more: rows.length > 50,
+  };
+}
+
+const listReports = async (env) => ({
+  reports: await all(env, `SELECT r.kind, r.target_id AS targetId, r.topic_id AS topicId, r.reason, r.details, r.created_at AS createdAt,
+      u.username AS reporter, t.title,
+      CASE r.kind WHEN 'topic' THEN substr(t.body, 1, 400) ELSE substr(rp.body, 1, 400) END AS excerpt,
+      CASE r.kind WHEN 'topic' THEN ta.username ELSE ra.username END AS author,
+      CASE r.kind WHEN 'topic' THEN t.deleted ELSE (rp.deleted OR t.deleted) END AS deleted
+    FROM reports r JOIN users u ON u.id = r.reporter_id JOIN topics t ON t.id = r.topic_id JOIN users ta ON ta.id = t.user_id
+      LEFT JOIN replies rp ON r.kind = 'reply' AND rp.id = r.target_id LEFT JOIN users ra ON ra.id = rp.user_id
+    WHERE r.status = 'open' ORDER BY r.id LIMIT 300`),
+});
+
+async function handleReport(env, body, me) {
+  const kind = body.kind === 'reply' ? 'reply' : 'topic';
+  const id = Number(body.id) || 0;
+  if (body.action !== 'delete' && body.action !== 'dismiss') fail(400, 'פעולה לא מוכרת');
+  if (body.action === 'delete') {
+    if (kind === 'topic') {
+      if (await one(env, 'SELECT 1 AS x FROM topics WHERE id = ? AND deleted = 0', id)) await removeTopic(env, id, me);
+    } else await removeReply(env, id, me);
+  }
+  await closeReports(env, me, 'kind = ? AND target_id = ?', kind, id);
+  return { ok: true };
+}
+
+const listTrash = async (env) => ({
+  topics: await all(env, `SELECT t.id, t.type, t.title, substr(t.body, 1, 300) AS excerpt, t.deleted_at AS deletedAt,
+      u.username AS author, d.username AS deletedBy
+    FROM topics t JOIN users u ON u.id = t.user_id LEFT JOIN users d ON d.id = t.deleted_by
+    WHERE t.deleted = 1 ORDER BY t.deleted_at DESC, t.id DESC LIMIT 200`),
+});
+
+const allSettings = async (env) => ({
+  rules: await getSetting(env, 'rules', DEFAULT_RULES),
+  banner: await getSetting(env, 'banner', ''),
+  words: await getSetting(env, 'words', []),
+});
+
+function cleanList(value, name, maxItems, minLength, maxLength) {
+  if (!Array.isArray(value)) fail(400, `${name}: בקשה לא תקינה`);
+  const list = [...new Set(value.map((v) => String(v).trim()).filter(Boolean))];
+  if (list.length > maxItems) fail(400, `${name}: אפשר עד ${maxItems} שורות`);
+  if (list.some((v) => v.length < minLength || v.length > maxLength)) fail(400, `${name}: כל שורה בין ${minLength} ל-${maxLength} תווים`);
+  return list;
+}
+
+async function saveSettings(env, body) {
+  // בודקים הכול לפני ששומרים, כדי שלא יישמר חצי
+  const changes = [];
+  if (body.rules !== undefined) changes.push(['rules', cleanList(body.rules, 'חוקים', 40, 2, 300)]);
+  if (body.banner !== undefined) {
+    const banner = String(body.banner).trim();
+    if (banner.length > 300) fail(400, 'באנר: אפשר עד 300 תווים');
+    changes.push(['banner', banner]);
+  }
+  if (body.words !== undefined) changes.push(['words', cleanList(body.words, 'מילים חסומות', 500, 2, 40)]);
+  for (const [key, value] of changes) await setSetting(env, key, value);
+  return allSettings(env);
+}
+
 async function route(env, request, url) {
   const method = request.method;
   const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
@@ -272,6 +499,8 @@ async function route(env, request, url) {
   const id = Number(arg) || 0;
   const me = await currentUser(env, request);
   const needUser = () => me || fail(401, 'צריך להתחבר');
+  const needStaff = () => { needUser(); if (!isStaff(me)) fail(403, 'רק לצוות הניהול'); };
+  const needAdmin = () => { needUser(); if (!me.is_admin) fail(403, 'רק למנהל'); };
   const readBody = async () => {
     const raw = await request.text();
     if (raw.length > 40000) fail(413, 'הטקסט ארוך מדי');
@@ -284,6 +513,7 @@ async function route(env, request, url) {
     const { username, key } = authInput(body);
     if (username.length < 3 || username.length > 16) fail(400, 'שם משתמש: בין 3 ל-16 תווים');
     await limit(env, `register:${await sha256(ip)}`, 10, 60);
+    if (await bannedWord(env, username.replace(/[_-]/g, ' '))) fail(400, 'שם המשתמש הזה לא מאושר בפורום');
     if (await one(env, 'SELECT 1 AS x FROM users WHERE username = ?', username)) fail(409, 'שם המשתמש תפוס');
     const verifiedPhone = phoneRequired(env) ? await checkPhoneCode(env, body) : null;
     const salt = randomHex(16);
@@ -306,7 +536,7 @@ async function route(env, request, url) {
     await limit(env, `login:${await sha256(ip + username.toLowerCase())}`, 10, 15);
     const user = await one(env, 'SELECT * FROM users WHERE username = ?', username);
     if (!user || (await sha256(user.salt + key)) !== user.pass_hash) fail(401, 'שם משתמש או סיסמה שגויים');
-    if (user.blocked) fail(403, 'המשתמש חסום');
+    if (isBlocked(user)) fail(403, blockMessage(user));
     return startSession(env, user);
   }
 
@@ -317,11 +547,44 @@ async function route(env, request, url) {
   }
 
   if (method === 'GET' && section === 'me') {
-    if (!me) return { user: null, unreadNotifications: 0, unreadMessages: 0 };
+    const banner = await getSetting(env, 'banner', '');
+    if (!me) return { user: null, unreadNotifications: 0, unreadMessages: 0, banner, warnings: [], openReports: 0 };
     const row = await one(env, `SELECT
       (SELECT COUNT(*) FROM notifications n JOIN topics t ON t.id = n.topic_id WHERE n.user_id = ? AND n.is_read = 0 AND t.deleted = 0) AS n,
       (SELECT COUNT(*) FROM messages WHERE to_id = ? AND is_read = 0) AS m`, me.id, me.id);
-    return { user: publicUser(me), unreadNotifications: row.n, unreadMessages: row.m };
+    return {
+      user: publicUser(me), unreadNotifications: row.n, unreadMessages: row.m, banner,
+      warnings: await all(env, 'SELECT id, reason, created_at AS createdAt FROM warnings WHERE user_id = ? AND seen = 0 ORDER BY id LIMIT 10', me.id),
+      openReports: isStaff(me) ? await openReportCount(env) : 0,
+    };
+  }
+
+  if (method === 'GET' && section === 'site') return { rules: await getSetting(env, 'rules', DEFAULT_RULES) };
+
+  if (method === 'POST' && section === 'warnings' && sub === 'seen') {
+    needUser();
+    await run(env, 'UPDATE warnings SET seen = 1 WHERE id = ? AND user_id = ?', id, me.id);
+    return { ok: true };
+  }
+
+  if (method === 'POST' && section === 'reports') {
+    needUser();
+    return addReport(env, await readBody(), me);
+  }
+
+  if (section === 'admin') {
+    needStaff();
+    if (method === 'GET' && arg === 'stats') return adminStats(env, url);
+    if (method === 'GET' && arg === 'users') return adminUsers(env, url);
+    if (method === 'GET' && arg === 'reports') return listReports(env);
+    if (method === 'POST' && arg === 'reports') return handleReport(env, await readBody(), me);
+    if (method === 'GET' && arg === 'trash') return listTrash(env);
+    if (arg === 'settings') {
+      needAdmin();
+      if (method === 'GET') return allSettings(env);
+      if (method === 'POST') return saveSettings(env, await readBody());
+    }
+    fail(404, 'לא נמצא');
   }
 
   if (section === 'topics') {
@@ -333,20 +596,35 @@ async function route(env, request, url) {
     needUser();
     if (method === 'POST' && sub === 'like') return toggleLike(env, id, me);
     if (method === 'POST' && sub === 'replies') return addReply(env, id, await readBody(), me);
+    if (method === 'POST' && (sub === 'pin' || sub === 'lock')) {
+      needStaff();
+      await findTopic(env, id);
+      const on = (await readBody()).on ? 1 : 0;
+      await run(env, `UPDATE topics SET ${sub === 'pin' ? 'pinned' : 'locked'} = ? WHERE id = ?`, on, id);
+      return { ok: true };
+    }
+    if (method === 'POST' && sub === 'restore') {
+      needStaff();
+      const result = await run(env, 'UPDATE topics SET deleted = 0, deleted_at = NULL, deleted_by = NULL WHERE id = ? AND deleted = 1', id);
+      if (!result.meta.changes) fail(404, 'הנושא לא נמצא בסל המיחזור');
+      return { ok: true };
+    }
     if (method === 'PUT' && !sub) {
       const topic = await findTopic(env, id);
       if (topic.user_id !== me.id && !me.is_admin) fail(403, 'אפשר לערוך רק נושא שלך');
       const body = await readBody();
+      const title = text(body.title, 'כותרת', 4, 120);
+      const content = text(body.body, 'תוכן', 10, 8000);
+      await checkWords(env, title, content);
       await run(env, 'UPDATE topics SET title = ?, body = ?, tag = ?, link = ?, updated_at = ? WHERE id = ?',
-        text(body.title, 'כותרת', 4, 120), text(body.body, 'תוכן', 10, 8000),
+        title, content,
         TAGS.includes(body.tag) ? body.tag : topic.tag, topic.type === 'dev' ? link(body.link) : '', Date.now(), id);
       return { id };
     }
     if (method === 'DELETE' && !sub) {
       const topic = await findTopic(env, id);
-      if (topic.user_id !== me.id && !me.is_admin) fail(403, 'אפשר למחוק רק נושא שלך');
-      await run(env, 'UPDATE topics SET deleted = 1 WHERE id = ?', id);
-      await run(env, 'DELETE FROM notifications WHERE topic_id = ?', id);
+      if (topic.user_id !== me.id && !isStaff(me)) fail(403, 'אפשר למחוק רק נושא שלך');
+      await removeTopic(env, id, me);
       return { ok: true };
     }
   }
@@ -354,8 +632,8 @@ async function route(env, request, url) {
   if (section === 'replies' && method === 'DELETE') {
     needUser();
     const reply = (await one(env, 'SELECT * FROM replies WHERE id = ? AND deleted = 0', id)) || fail(404, 'התגובה לא נמצאה');
-    if (reply.user_id !== me.id && !me.is_admin) fail(403, 'אפשר למחוק רק תגובה שלך');
-    await run(env, 'UPDATE replies SET deleted = 1 WHERE id = ?', id);
+    if (reply.user_id !== me.id && !isStaff(me)) fail(403, 'אפשר למחוק רק תגובה שלך');
+    await removeReply(env, id, me);
     return { ok: true };
   }
 
@@ -363,27 +641,55 @@ async function route(env, request, url) {
     if (method === 'GET' && !arg) {
       const search = (url.searchParams.get('q') || '').trim().slice(0, 20).replace(/[!%_]/g, '!$&');
       return {
-        users: await all(env, `SELECT u.username, u.created_at AS createdAt, u.is_admin AS isAdmin,
+        users: await all(env, `SELECT u.username, u.created_at AS createdAt, u.is_admin AS isAdmin, u.is_mod AS isMod,
             (SELECT COUNT(*) FROM topics t WHERE t.user_id = u.id AND t.deleted = 0 AND t.type = 'idea') AS ideas,
             (SELECT COUNT(*) FROM topics t WHERE t.user_id = u.id AND t.deleted = 0 AND t.type = 'dev') AS developments,
             (SELECT COUNT(*) FROM likes l JOIN topics t ON t.id = l.topic_id WHERE t.user_id = u.id AND t.deleted = 0) AS likes
-          FROM users u WHERE u.blocked = 0 AND u.username LIKE ? ESCAPE '!'
-          ORDER BY developments DESC, likes DESC, u.id LIMIT 200`, `%${search}%`),
+          FROM users u WHERE (u.blocked = 0 OR (u.blocked_until > 0 AND u.blocked_until <= ?)) AND u.username LIKE ? ESCAPE '!'
+          ORDER BY developments DESC, likes DESC, u.id LIMIT 200`, Date.now(), `%${search}%`),
       };
     }
     if (method === 'GET') {
       const u = await findUser(env, arg);
-      return { user: { username: u.username, createdAt: u.created_at, isAdmin: !!u.is_admin, blocked: !!u.blocked } };
+      return { user: { username: u.username, createdAt: u.created_at, isAdmin: !!u.is_admin, isMod: !!u.is_mod, blocked: isBlocked(u) } };
+    }
+    if (method === 'POST' && sub === 'warn') {
+      needStaff();
+      const target = await findUser(env, arg);
+      needAuthority(me, target);
+      const reason = text((await readBody()).reason, 'סיבה', 3, 500);
+      await limit(env, `warn:${me.id}`, 30, 10);
+      await run(env, 'INSERT INTO warnings (user_id, by_id, reason, created_at) VALUES (?, ?, ?, ?)', target.id, me.id, reason, Date.now());
+      return { ok: true };
     }
     if (method === 'POST' && sub === 'block') {
-      needUser();
-      if (!me.is_admin) fail(403, 'רק מנהל יכול לחסום');
+      needStaff();
       const target = await findUser(env, arg);
-      if (target.is_admin) fail(400, 'אי אפשר לחסום מנהל');
-      const blocked = (await readBody()).blocked ? 1 : 0;
-      await run(env, 'UPDATE users SET blocked = ? WHERE id = ?', blocked, target.id);
-      if (blocked) await run(env, 'DELETE FROM sessions WHERE user_id = ?', target.id);
-      return { blocked: !!blocked };
+      needAuthority(me, target);
+      // חסימה ללא הגבלת זמן היא החלטה של מנהל, ורק מנהל משנה אותה
+      if (isBlocked(target) && !target.blocked_until && !me.is_admin) fail(403, 'רק מנהל יכול לשנות חסימה ללא הגבלת זמן');
+      const body = await readBody();
+      if (body.blocked === false) {
+        await run(env, "UPDATE users SET blocked = 0, blocked_until = 0, block_reason = '' WHERE id = ?", target.id);
+        return { blocked: false };
+      }
+      const days = Number(body.days || 0);
+      if (!BLOCK_DAYS.includes(days)) fail(400, 'משך החסימה לא תקין');
+      if (!days && !me.is_admin) fail(403, 'רק מנהל יכול לחסום ללא הגבלת זמן');
+      await run(env, 'UPDATE users SET blocked = 1, blocked_until = ?, block_reason = ? WHERE id = ?',
+        days ? Date.now() + days * DAY_MS : 0, String(body.reason || '').trim().slice(0, 300), target.id);
+      await run(env, 'DELETE FROM sessions WHERE user_id = ?', target.id);
+      return { blocked: true };
+    }
+    if (method === 'POST' && sub === 'role') {
+      needAdmin();
+      const target = await findUser(env, arg);
+      if (target.id === me.id) fail(400, 'אי אפשר לשנות את התפקיד של עצמך');
+      const { role } = await readBody();
+      if (!['user', 'mod', 'admin'].includes(role)) fail(400, 'תפקיד לא מוכר');
+      if (role !== 'user' && isBlocked(target)) fail(400, 'המשתמש חסום. קודם מבטלים את החסימה');
+      await run(env, 'UPDATE users SET is_admin = ?, is_mod = ? WHERE id = ?', role === 'admin' ? 1 : 0, role === 'mod' ? 1 : 0, target.id);
+      return { role };
     }
   }
 
@@ -427,7 +733,8 @@ async function route(env, request, url) {
     }
     if (method === 'POST') {
       const content = text((await readBody()).body, 'הודעה', 1, 2000);
-      if (other.blocked) fail(400, 'המשתמש חסום');
+      if (isBlocked(other)) fail(400, 'המשתמש חסום');
+      await checkWords(env, content);
       await limit(env, `msg:${me.id}`, 60, 10);
       await run(env, 'INSERT INTO messages (from_id, to_id, body, created_at) VALUES (?, ?, ?, ?)', me.id, other.id, content, Date.now());
       return { ok: true };
@@ -453,7 +760,7 @@ export default {
     try {
       if (!env.DB) fail(500, 'חסר חיבור למסד הנתונים: צריך להוסיף Binding מסוג D1 בשם DB');
       if (!schemaReady) {
-        await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
+        await prepareDatabase(env);
         schemaReady = true;
       }
       const url = new URL(request.url);
