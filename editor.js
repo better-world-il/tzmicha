@@ -131,6 +131,7 @@ const plainText = (value) => String(value || '')
 /* ---------- העורך ---------- */
 
 const TOOL_ICONS = {
+  upload: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12',
   list: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
   numbers: 'M10 6h11M10 12h11M10 18h11M4 4h1v5M4 9h2M4 15h2v2H4v3h2',
   code: 'M16 18l6-6-6-6M8 6l-6 6 6 6',
@@ -157,6 +158,47 @@ const HELP = [
   ['[טקסט](https://...)', 'קישור'], ['![תיאור](https://...)', 'תמונה מקישור'], ['%(#d32f2f)[טקסט]', 'צבע'],
   ['|-טקסט-|', 'מרכז'], ['||טקסט||', 'ספוילר'], ['@שם', 'תיוג משתמש'],
 ];
+
+const MAX_UPLOAD = 1400000; // תווי base64
+
+const asBase64 = (url) => url.slice(url.indexOf(',') + 1);
+const readFile = (file) => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(asBase64(reader.result));
+  reader.onerror = () => reject(new Error('לא הצלחתי לקרוא את הקובץ'));
+  reader.readAsDataURL(file);
+});
+
+// מקטין את התמונה בדפדפן לפני השליחה. הציור מחדש גם מסיר נתוני מיקום שמצלמה שומרת בקובץ
+async function shrinkImage(file) {
+  if (!/^image\/(jpeg|png|gif|webp|bmp)$/.test(file.type)) throw new Error('אפשר להעלות רק תמונות');
+  if (file.type === 'image/gif') {
+    // אנימציה נשמרת רק כשהקובץ נשלח כמו שהוא
+    const data = await readFile(file);
+    if (data.length > MAX_UPLOAD) throw new Error('קובץ ה-GIF גדול מדי (עד 1MB)');
+    return data;
+  }
+  const bitmap = await createImageBitmap(file).catch(() => { throw new Error('הקובץ אינו תמונה תקינה'); });
+  for (const [side, quality] of [[1600, 0.85], [1280, 0.75], [1000, 0.65]]) {
+    const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext('2d');
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    // צילום מסך קטן נשאר PNG, כדי שהכתב יישאר חד
+    if (file.type === 'image/png') {
+      const png = asBase64(canvas.toDataURL('image/png'));
+      if (png.length < 500000) return png;
+    }
+    context.globalCompositeOperation = 'destination-over';
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    const jpeg = asBase64(canvas.toDataURL('image/jpeg', quality));
+    if (jpeg.length <= MAX_UPLOAD) return jpeg;
+  }
+  throw new Error('התמונה גדולה מדי');
+}
 
 // עוטף תיבת טקסט בסרגל כלים ובתצוגה מקדימה
 function editor(area) {
@@ -215,6 +257,45 @@ function editor(area) {
   color.addEventListener('change', (e) => { e.stopPropagation(); wrap(`%(${color.value})[`, ']', 'טקסט צבעוני'); });
   color.addEventListener('input', (e) => e.stopPropagation());
 
+  // העלאת תמונה: מהכפתור, בהדבקה או בגרירה
+  let uploading = 0;
+  let uploads = 0;
+  const upload = async (files) => {
+    for (const file of files) {
+      const mark = `[מעלה תמונה ${++uploads}...]`;
+      replace(mark, area.selectionStart, area.selectionEnd, mark.length, mark.length);
+      const send = area.form && area.form.querySelector('.send-button');
+      uploading++;
+      if (send) send.disabled = true;
+      let result = '';
+      try {
+        const { url } = await api('images', { method: 'POST', body: await shrinkImage(file) });
+        result = `![תמונה](${url})\n`;
+      } catch (error) {
+        toast(error.message);
+      }
+      const at = area.value.indexOf(mark);
+      if (at >= 0) area.setRangeText(result, at, at + mark.length, 'end');
+      changed();
+      if (--uploading === 0 && send) send.disabled = false;
+    }
+  };
+  const images = (list) => [...list].filter((f) => f && f.type.startsWith('image/'));
+  const picker = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
+  picker.addEventListener('input', (e) => e.stopPropagation());
+  picker.addEventListener('change', (e) => { e.stopPropagation(); const files = images(picker.files); picker.value = ''; upload(files); });
+  if (state.images) {
+    area.addEventListener('paste', (e) => {
+      const files = images([...e.clipboardData.items].filter((i) => i.kind === 'file').map((i) => i.getAsFile()));
+      if (files.length) { e.preventDefault(); upload(files); }
+    });
+    area.addEventListener('dragover', (e) => { if ([...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
+    area.addEventListener('drop', (e) => {
+      const files = images(e.dataTransfer.files);
+      if (files.length) { e.preventDefault(); upload(files); }
+    });
+  }
+
   let root;
   const showPreview = (on) => {
     root.classList.toggle('no-preview', !on);
@@ -232,6 +313,8 @@ function editor(area) {
     tool('code', 'קוד', () => (area.value.slice(area.selectionStart, area.selectionEnd).includes('\n') || area.selectionStart === area.selectionEnd
       ? block('```\n', '\n```', 'קוד') : wrap('`', '`', 'קוד'))),
     tool('link', 'קישור', () => { const url = address('כתובת הקישור'); if (url) wrap('[', `](${url})`, 'טקסט הקישור'); }),
+    state.images ? tool('upload', 'העלאת תמונה (אפשר גם להדביק או לגרור)', () => picker.click()) : null,
+    picker,
     tool('image', 'תמונה מקישור', () => { const url = address('כתובת התמונה'); if (url) wrap('![', `](${url})`, 'תיאור התמונה'); }),
     color,
     tool('right', 'יישור לימין', () => lines('', '-|', 'טקסט')),

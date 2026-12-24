@@ -6,7 +6,7 @@ const API = CONFIG.apiUrl.replace(/\/+$/, '');
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
 const $ = (id) => document.getElementById(id);
 
-const state = { user: null, notifications: 0, messages: 0, banner: '', warnings: [], openReports: 0 };
+const state = { user: null, notifications: 0, messages: 0, banner: '', warnings: [], openReports: 0, images: false };
 const isStaff = () => !!state.user && !!(state.user.isAdmin || state.user.isMod);
 let renderId = 0;
 let chatTimer = null;
@@ -85,10 +85,12 @@ async function api(path, { method = 'GET', body } = {}) {
   const headers = {};
   const token = localStorage.getItem('token');
   if (token) headers.Authorization = `Bearer ${token}`;
-  if (body) headers['Content-Type'] = 'application/json';
+  // מחרוזת נשלחת כמו שהיא (תמונה), וכל דבר אחר כ-JSON
+  const raw = typeof body === 'string';
+  if (body) headers['Content-Type'] = raw ? 'text/plain' : 'application/json';
   let response;
   try {
-    response = await fetch(`${API}/api/${path}`, { method, headers, body: body && JSON.stringify(body) });
+    response = await fetch(`${API}/api/${path}`, { method, headers, body: raw ? body : body && JSON.stringify(body) });
   } catch {
     throw new Error('אין חיבור לשרת. בדוק את האינטרנט, או שהסינון חוסם את כתובת השרת');
   }
@@ -162,6 +164,7 @@ async function refreshMe() {
   state.notifications = data.unreadNotifications;
   state.messages = data.unreadMessages;
   state.banner = data.banner || '';
+  state.images = !!data.images;
   state.warnings = data.warnings || [];
   state.openReports = data.openReports || 0;
   drawSidebars();

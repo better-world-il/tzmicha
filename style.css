@@ -196,3 +196,6 @@ textarea { resize: vertical; min-height: 110px; }
 .dialog-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .dialog-head h2 { margin: 0; overflow-wrap: anywhere; }
 form.stack.dialog-part { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+.gallery figure { margin: 0; border: 1px solid var(--line); border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.gallery img { width: 100%; height: 130px; object-fit: contain; background: var(--side); border-radius: 6px; }

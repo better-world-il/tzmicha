@@ -196,6 +196,26 @@ async function adminTrashTab() {
     }) }, 'שחזור')));
 }
 
+async function adminImagesTab(params) {
+  const page = Number(params.get('page')) || 0;
+  const data = await api(`admin/images?page=${page}`);
+  if (!data.configured) return [h('div', { class: 'empty' }, 'העלאת תמונות עוד לא הופעלה: חסר בשרת מפתח הגישה ל-GitHub')];
+  if (!data.images.length) return [h('div', { class: 'empty' }, 'עדיין לא הועלו תמונות')];
+  const go = (n) => { location.hash = hashFor('admin/images', { page: n || '' }); };
+  return [
+    h('div', { class: 'gallery' }, data.images.map((image) => h('figure', null,
+      h('a', { href: image.url, target: '_blank', rel: 'noopener noreferrer' }, h('img', { src: image.url, alt: '', loading: 'lazy' })),
+      h('figcaption', { class: 'hint' }, userLink(image.username), ` · ${ago(image.createdAt)} · ${Math.ceil(image.size / 1024)}KB`),
+      h('button', { type: 'button', class: 'btn', onclick: (e) => {
+        if (!confirm('למחוק את התמונה? בפוסט שבו היא מופיעה היא תפסיק להופיע.')) return;
+        act(e.currentTarget, async () => { await api(`img/${image.name}`, { method: 'DELETE' }); await render(); });
+      } }, 'מחיקה')))),
+    h('div', { class: 'actions' },
+      page > 0 ? h('button', { type: 'button', class: 'btn', onclick: () => go(page - 1) }, 'לעמוד הקודם') : null,
+      data.more ? h('button', { type: 'button', class: 'btn', onclick: () => go(page + 1) }, 'לעמוד הבא') : null),
+  ];
+}
+
 async function adminSettingsTab() {
   const data = await api('admin/settings');
   const lines = (value) => value.split('\n');
@@ -218,9 +238,9 @@ async function adminSettingsTab() {
 async function adminView(tab, params) {
   if (!requireLogin()) return [];
   if (!isStaff()) return [h('div', { class: 'box error' }, 'העמוד הזה לצוות הניהול בלבד')];
-  const tabs = [['stats', 'לוח בקרה'], ['reports', 'דיווחים'], ['users', 'משתמשים'], ['trash', 'סל מיחזור'],
+  const tabs = [['stats', 'לוח בקרה'], ['reports', 'דיווחים'], ['users', 'משתמשים'], ['images', 'תמונות'], ['trash', 'סל מיחזור'],
     state.user.isAdmin ? ['settings', 'הגדרות'] : null].filter(Boolean);
-  const views = { stats: adminStatsTab, reports: adminReportsTab, users: adminUsersTab, trash: adminTrashTab, settings: adminSettingsTab };
+  const views = { stats: adminStatsTab, reports: adminReportsTab, users: adminUsersTab, images: adminImagesTab, trash: adminTrashTab, settings: adminSettingsTab };
   const name = tabs.some(([key]) => key === tab) ? tab : 'stats';
   return [
     h('h1', null, 'ניהול'),
