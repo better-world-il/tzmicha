@@ -1,0 +1,622 @@
+// פורום צמיחה: האתר
+'use strict';
+
+const CONFIG = window.FORUM_CONFIG;
+const API = CONFIG.apiUrl.replace(/\/+$/, '');
+const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
+const $ = (id) => document.getElementById(id);
+
+const state = { user: null, notifications: 0, messages: 0 };
+let renderId = 0;
+let chatTimer = null;
+
+/* ---------- עזרים ---------- */
+
+// בונה אלמנט. טקסט תמיד נכנס כטקסט ולא כ-HTML, כדי שאי אפשר יהיה להזריק קוד.
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
+    else if (key === 'class') el.className = value;
+    else if (key === 'value') el.value = value;
+    else el.setAttribute(key, value === true ? '' : value);
+  }
+  el.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
+  if (tag === 'select' && attrs && attrs.value !== undefined) el.value = attrs.value;
+  return el;
+}
+
+const ICONS = {
+  bulb: 'M9 18h6M10 22h4M12 2a7 7 0 0 0-4 13c1 1 1 2 1 3h6c0-1 0-2 1-3a7 7 0 0 0-4-13z',
+  code: 'M16 18l6-6-6-6M8 6l-6 6 6 6',
+  external: 'M15 3h6v6M10 14L21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6',
+  users: 'M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8M23 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8',
+  rules: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
+  bell: 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0',
+  chat: 'M21 11.5a8.4 8.4 0 0 1-9 8.4L3 21l1.6-4.5A8.4 8.4 0 1 1 21 11.5z',
+  search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16M21 21l-4.3-4.3',
+  login: 'M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3',
+  logout: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
+};
+
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', ICONS[name]);
+  svg.append(path);
+  return svg;
+}
+
+const COLORS = ['#3f51b5', '#009688', '#00acc1', '#e91e63', '#673ab7', '#f4511e', '#7c8b1a', '#8d6e63'];
+function avatar(name, small) {
+  const sum = [...name].reduce((n, ch) => n + ch.codePointAt(0), 0);
+  return h('span', { class: `avatar${small ? ' small' : ''}`, style: `background:${COLORS[sum % COLORS.length]}`, 'aria-hidden': 'true' }, [...name][0].toUpperCase());
+}
+
+const userLink = (name) => h('a', { href: `#/user/${encodeURIComponent(name)}` }, name);
+const tagBadge = (tag) => h('span', { class: `tag t${Math.max(0, TAGS.indexOf(tag))}` }, tag);
+const short = (n) => (n >= 1000 ? `${Math.round(n / 100) / 10}k` : String(n));
+
+const relative = new Intl.RelativeTimeFormat('he', { numeric: 'auto' });
+function ago(time) {
+  const seconds = Math.round((time - Date.now()) / 1000);
+  if (seconds > -60) return 'לפני פחות מדקה';
+  const units = [['year', 31536000], ['month', 2592000], ['day', 86400], ['hour', 3600], ['minute', 60]];
+  const [unit, size] = units.find(([, s]) => -seconds >= s);
+  return relative.format(Math.round(seconds / size), unit);
+}
+
+// טקסט של משתמשים: קישורים ותיוגי @שם הופכים ללחיצים
+function richText(value) {
+  const parts = value.split(/(https?:\/\/[^\s<>"]+|@[\p{L}\p{N}_-]{2,20})/gu);
+  return h('div', { class: 'body' }, parts.map((part, i) => {
+    if (i % 2 === 0) return part;
+    if (part.startsWith('@')) return h('a', { href: `#/user/${encodeURIComponent(part.slice(1))}` }, part);
+    return h('a', { href: part, target: '_blank', rel: 'noopener noreferrer nofollow' }, part);
+  }));
+}
+
+function toast(message) {
+  const box = $('toast');
+  box.textContent = message;
+  box.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { box.hidden = true; }, 4000);
+}
+
+async function api(path, { method = 'GET', body } = {}) {
+  const headers = {};
+  const token = localStorage.getItem('token');
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body) headers['Content-Type'] = 'application/json';
+  let response;
+  try {
+    response = await fetch(`${API}/api/${path}`, { method, headers, body: body && JSON.stringify(body) });
+  } catch {
+    throw new Error('אין חיבור לשרת. בדוק את האינטרנט, או שהסינון חוסם את כתובת השרת');
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    if (response.status === 401 && token && path !== 'login') { localStorage.removeItem('token'); state.user = null; drawSidebars(); }
+    throw new Error(data.error || 'שגיאה בשרת');
+  }
+  return data;
+}
+
+// מריץ פעולה של כפתור או טופס, מונע לחיצה כפולה ומציג שגיאה
+async function act(button, fn) {
+  if (button) button.disabled = true;
+  try { await fn(); } catch (error) { toast(error.message); }
+  if (button) button.disabled = false;
+}
+
+function requireLogin() {
+  if (state.user) return true;
+  toast('צריך להתחבר קודם');
+  sessionStorage.setItem('returnTo', location.hash);
+  location.hash = '#/login';
+  return false;
+}
+
+// הסיסמה לא יוצאת מהדפדפן: נשלח רק מפתח שנגזר ממנה
+async function passwordKey(username, password) {
+  const enc = new TextEncoder();
+  const material = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-256', salt: enc.encode(`tzmicha:${username.toLowerCase()}`), iterations: 200000 }, material, 256);
+  return [...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/* ---------- סרגלי צד ---------- */
+
+function item(iconName, label, { href, onclick, badge, active, target } = {}) {
+  return h(href ? 'a' : 'button', {
+    class: `item${active ? ' active' : ''}`, href, onclick, target,
+    rel: target ? 'noopener noreferrer' : null, type: href ? null : 'button', 'aria-current': active ? 'page' : null,
+  }, iconName.nodeType ? iconName : icon(iconName), h('span', { class: 'label' }, label), badge ? h('span', { class: 'badge' }, badge > 99 ? '99+' : String(badge)) : null);
+}
+
+function drawSidebars() {
+  const page = location.hash.slice(2).split(/[/?]/)[0] || 'ideas';
+  $('nav').replaceChildren(
+    item('bulb', 'רעיונות', { href: '#/ideas', active: page === 'ideas' }),
+    item('code', 'פיתוחים שפותחו', { href: '#/dev', active: page === 'dev' }),
+    item('external', CONFIG.externalForum.title, { href: CONFIG.externalForum.url, target: '_blank' }),
+    item('users', 'צפייה במשתמשים', { href: '#/users', active: page === 'users' }),
+    item('rules', 'חוקי הפורום', { href: '#/rules', active: page === 'rules' }),
+  );
+  const name = state.user && state.user.username;
+  $('userbar').replaceChildren(...(name ? [
+    item(avatar(name, true), name, { href: `#/user/${encodeURIComponent(name)}` }),
+    item('search', 'חיפוש', { href: '#/search', active: page === 'search' }),
+    item('bell', 'התראות', { onclick: toggleNotifications, badge: state.notifications }),
+    item('chat', 'צ\'אטים', { href: '#/chats', badge: state.messages, active: page === 'chats' || page === 'chat' }),
+    item('logout', 'יציאה', { onclick: logout }),
+  ] : [
+    item('login', 'כניסה / הרשמה', { href: '#/login', active: page === 'login' }),
+    item('search', 'חיפוש', { href: '#/search', active: page === 'search' }),
+  ]));
+}
+
+async function refreshMe() {
+  const data = await api('me');
+  state.user = data.user;
+  state.notifications = data.unreadNotifications;
+  state.messages = data.unreadMessages;
+  drawSidebars();
+}
+
+async function logout() {
+  await api('logout', { method: 'POST' }).catch(() => {});
+  localStorage.removeItem('token');
+  Object.assign(state, { user: null, notifications: 0, messages: 0 });
+  drawSidebars();
+  location.hash = '#/ideas';
+  render();
+}
+
+/* ---------- התראות ---------- */
+
+const NOTE_TEXT = { like: 'עשה לייק לנושא:', reply: 'פרסם תגובה ל:', mention: 'תייג אותך בנושא:', dev: 'פיתח תוכנה לרעיון שאהבת:' };
+
+function noteRow(note) {
+  return h('a', {
+    class: `note${note.isRead ? '' : ' unread'}`, href: `#/topic/${note.topicId}`,
+    onclick: () => {
+      $('popup').hidden = true;
+      if (!note.isRead) api('notifications/read', { method: 'POST', body: { id: note.id } }).then(refreshMe).catch(() => {});
+    },
+  }, avatar(note.actor), h('div', { class: 'content' },
+    h('div', null, h('b', null, note.actor), ` ${NOTE_TEXT[note.type] || ''} `, h('b', null, note.title)),
+    h('div', { class: 'hint' }, ago(note.createdAt))), h('span', { class: 'dot' }));
+}
+
+async function markAllRead() {
+  await api('notifications/read', { method: 'POST', body: {} });
+  await refreshMe();
+}
+
+async function toggleNotifications(event) {
+  const popup = $('popup');
+  if (!popup.hidden) { popup.hidden = true; return; }
+  const anchor = event.currentTarget.getBoundingClientRect();
+  await act(null, async () => {
+    const { notifications } = await api('notifications');
+    let unreadOnly = false;
+    const draw = () => {
+      const shown = notifications.filter((n) => !unreadOnly || !n.isRead);
+      const tab = (label, value) => h('button', { type: 'button', class: unreadOnly === value ? 'active' : null, onclick: (e) => { e.stopPropagation(); unreadOnly = value; draw(); } }, label);
+      popup.replaceChildren(
+        h('div', { class: 'tabs' }, tab('הכל', false), tab(`לא נקרא ${notifications.filter((n) => !n.isRead).length}`, true)),
+        h('div', { class: 'popup-list' }, shown.length ? shown.map(noteRow) : h('div', { class: 'empty' }, 'אין התראות')),
+        h('div', { class: 'popup-actions' },
+          h('button', { type: 'button', class: 'btn', onclick: (e) => { e.stopPropagation(); act(e.currentTarget, async () => { await markAllRead(); notifications.forEach((n) => { n.isRead = 1; }); draw(); }); } }, 'סימון הכל כנקרא'),
+          h('a', { class: 'btn primary', href: '#/notifications', onclick: () => { popup.hidden = true; } }, 'כל ההתראות')),
+      );
+    };
+    draw();
+    popup.hidden = false;
+    // ליד הפעמון, בלי לצאת מהמסך
+    popup.style.left = `${Math.max(8, Math.min(anchor.left < 380 ? (anchor.width > 150 ? anchor.right : anchor.left) : anchor.left - 180, innerWidth - popup.offsetWidth - 8))}px`;
+    popup.style.top = `${Math.max(8, Math.min(anchor.bottom + 4, innerHeight - popup.offsetHeight - 8))}px`;
+  });
+}
+
+/* ---------- רשימות נושאים ---------- */
+
+async function likeTopic(topic, button, draw) {
+  if (!requireLogin()) return;
+  await act(button, async () => {
+    Object.assign(topic, await api(`topics/${topic.id}/like`, { method: 'POST' }));
+    draw();
+  });
+}
+
+function topicRow(topic) {
+  const likeButton = h('button', { type: 'button', title: 'לייק', onclick: (e) => likeTopic(topic, e.currentTarget, drawLike) });
+  const drawLike = () => {
+    likeButton.className = `stat${topic.liked ? ' liked' : ''}`;
+    likeButton.setAttribute('aria-pressed', String(!!topic.liked));
+    likeButton.replaceChildren(h('b', null, short(topic.likes)), 'לייקים');
+  };
+  drawLike();
+  const stat = (n, label) => h('div', { class: 'stat' }, h('b', null, short(n)), label);
+  return h('article', { class: 'row' },
+    avatar(topic.author),
+    h('div', { class: 'title' },
+      h('h3', null, tagBadge(topic.tag), topic.developments ? h('span', { class: 'tag done' }, 'פותח') : null,
+        h('a', { href: `#/topic/${topic.id}` }, topic.title)),
+      h('div', { class: 'meta' }, userLink(topic.author), h('span', null, ago(topic.createdAt)), topic.type === 'dev' ? h('span', null, 'פיתוח') : null)),
+    likeButton, stat(topic.replies, 'תגובות'), stat(topic.views, 'צפיות'),
+    h('div', { class: 'preview' }, topic.lastReplyBy
+      ? [h('b', null, `${topic.lastReplyBy}: `), topic.lastReply] : 'אין תגובות'));
+}
+
+function hashFor(path, params) {
+  const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString();
+  return `#/${path}${query ? `?${query}` : ''}`;
+}
+
+// רשימת נושאים עם סינון, מיון ודפדוף. path הוא 'ideas', 'dev' או 'search'
+async function listView(path, params) {
+  const type = { ideas: 'idea', dev: 'dev' }[path] || '';
+  const filters = Object.fromEntries(params);
+  const page = Number(filters.page) || 0;
+  const apply = (changes) => { location.hash = hashFor(path, { ...filters, page: '', ...changes }); };
+  const data = await api(`topics?${new URLSearchParams({ ...filters, type, sort: filters.sort || (path === 'dev' ? 'new' : 'active') })}`);
+
+  const select = (label, key, options, fallback = '') => h('label', null, label,
+    h('select', { value: filters[key] || fallback, onchange: (e) => apply({ [key]: e.target.value }) },
+      options.map(([value, text]) => h('option', { value }, text))));
+
+  const toolbar = h('div', { class: 'toolbar' },
+    select('מיון', 'sort', [['active', 'פעילות אחרונה'], ['likes', 'הכי אהובים'], ['new', 'החדשים']], path === 'dev' ? 'new' : 'active'),
+    select('סוג', 'tag', [['', 'הכל'], ...TAGS.map((t) => [t, t])]),
+    path === 'ideas' ? select('מצב', 'open', [['', 'כל הרעיונות'], ['1', 'עוד לא פותחו']]) : null,
+    h('span', { class: 'spacer' }),
+    path === 'search' ? null : h('a', { class: 'btn primary', href: `#/new?type=${type}` }, path === 'dev' ? 'פרסום תוכנה' : 'רעיון חדש'));
+
+  const searchForm = path === 'search' ? h('form', { class: 'toolbar', role: 'search', onsubmit: (e) => { e.preventDefault(); apply({ q: e.target.q.value.trim() }); } },
+    h('input', { type: 'search', name: 'q', value: filters.q || '', placeholder: 'מה לחפש?', 'aria-label': 'חיפוש', style: 'flex:1' }),
+    h('button', { class: 'btn primary' }, 'חפש')) : null;
+
+  return [
+    h('h1', null, { ideas: 'רעיונות לתוכנות', dev: 'פיתוחים שפותחו', search: 'חיפוש' }[path]),
+    searchForm, toolbar,
+    data.topics.length ? data.topics.map(topicRow) : h('div', { class: 'empty' }, path === 'search' ? 'לא נמצאו נושאים' : 'עדיין אין כאן נושאים. אתה יכול להיות הראשון'),
+    h('div', { class: 'actions' },
+      page > 0 ? h('button', { type: 'button', class: 'btn', onclick: () => apply({ page: String(page - 1 || '') }) }, 'לעמוד הקודם') : null,
+      data.more ? h('button', { type: 'button', class: 'btn', onclick: () => apply({ page: String(page + 1) }) }, 'לעמוד הבא') : null),
+  ];
+}
+
+/* ---------- עמוד נושא ---------- */
+
+async function topicView(id) {
+  const seen = `seen:${id}`;
+  const data = await api(`topics/${id}${sessionStorage.getItem(seen) ? '' : '?view=1'}`);
+  sessionStorage.setItem(seen, '1');
+  const { topic, replies, developments, idea } = data;
+  const mine = (author) => state.user && (state.user.username === author || state.user.isAdmin);
+
+  const likeButton = h('button', { type: 'button', onclick: (e) => likeTopic(topic, e.currentTarget, drawLike) });
+  const drawLike = () => {
+    likeButton.className = `btn${topic.liked ? ' liked' : ''}`;
+    likeButton.setAttribute('aria-pressed', String(!!topic.liked));
+    likeButton.textContent = `${topic.liked ? '♥' : '♡'} לייק · ${topic.likes}`;
+  };
+  drawLike();
+
+  const remove = (path, question, after) => h('button', {
+    type: 'button', class: 'btn link',
+    onclick: (e) => { if (confirm(question)) act(e.currentTarget, async () => { await api(path, { method: 'DELETE' }); after(); }); },
+  }, 'מחיקה');
+
+  const replyBox = h('textarea', { name: 'body', maxlength: 4000, required: true, placeholder: 'כתוב תגובה. אפשר לתייג עם @שם', 'aria-label': 'תגובה' });
+  replyBox.value = localStorage.getItem(`reply:${id}`) || '';
+  replyBox.addEventListener('input', () => localStorage.setItem(`reply:${id}`, replyBox.value));
+
+  return [
+    h('h1', null, tagBadge(topic.tag), developments.length ? h('span', { class: 'tag done' }, 'פותח') : null, topic.title),
+    idea ? h('div', { class: 'box' }, 'פותח לפי הרעיון: ', h('a', { href: `#/topic/${idea.id}` }, idea.title)) : null,
+    developments.length ? h('div', { class: 'box done' }, h('b', null, 'הרעיון הזה פותח!'), developments.map((d) =>
+      h('div', null, h('a', { href: `#/topic/${d.id}` }, d.title), ' · מאת ', userLink(d.author)))) : null,
+    h('article', { class: 'post' }, avatar(topic.author), h('div', { class: 'content' },
+      h('div', { class: 'meta' }, userLink(topic.author), h('span', null, ago(topic.createdAt)), h('span', null, `${topic.views} צפיות`),
+        topic.updatedAt > topic.createdAt ? h('span', null, 'נערך') : null),
+      richText(topic.body),
+      topic.link ? h('p', null, h('a', { class: 'btn primary', href: topic.link, target: '_blank', rel: 'noopener noreferrer nofollow' }, 'לתוכנה'),
+        h('span', { class: 'hint', dir: 'ltr', style: 'display:block' }, topic.link)) : null,
+      h('div', { class: 'actions' }, likeButton,
+        topic.type === 'idea' ? h('a', { class: 'btn', href: `#/new?type=dev&idea=${topic.id}` }, 'פיתחתי את זה') : null,
+        mine(topic.author) ? h('a', { class: 'btn link', href: `#/edit/${topic.id}` }, 'עריכה') : null,
+        mine(topic.author) ? remove(`topics/${topic.id}`, 'למחוק את הנושא?', () => { location.hash = topic.type === 'dev' ? '#/dev' : '#/ideas'; }) : null))),
+    h('h2', null, `תגובות (${replies.length})`),
+    replies.map((r) => h('article', { class: 'post' }, avatar(r.author), h('div', { class: 'content' },
+      h('div', { class: 'meta' }, userLink(r.author), h('span', null, ago(r.createdAt)),
+        mine(r.author) ? remove(`replies/${r.id}`, 'למחוק את התגובה?', render) : null),
+      richText(r.body)))),
+    state.user ? h('form', { class: 'stack', onsubmit: (e) => {
+      e.preventDefault();
+      act(e.submitter, async () => {
+        await api(`topics/${id}/replies`, { method: 'POST', body: { body: replyBox.value } });
+        localStorage.removeItem(`reply:${id}`);
+        await render();
+      });
+    } }, replyBox, h('div', null, h('button', { class: 'btn primary' }, 'פרסום תגובה')))
+      : h('div', { class: 'box' }, h('a', { href: '#/login' }, 'התחבר'), ' כדי להגיב'),
+  ];
+}
+
+/* ---------- כתיבה ועריכה ---------- */
+
+async function editorView(params, editId) {
+  if (!requireLogin()) return [];
+  const old = editId ? (await api(`topics/${editId}`)).topic : null;
+  const type = old ? old.type : params.get('type') === 'dev' ? 'dev' : 'idea';
+  const draftKey = `draft:${type}`;
+  const draft = old || JSON.parse(localStorage.getItem(draftKey) || '{}');
+  const ideas = type === 'dev' && !old ? (await api('topics?type=idea&sort=likes')).topics : [];
+
+  const wanted = params.get('idea');
+  if (wanted && ideas.length && !ideas.some((i) => String(i.id) === wanted)) {
+    ideas.unshift((await api(`topics/${Number(wanted)}`)).topic);
+  }
+
+  const ideaSelect = type === 'dev' && !old ? h('select', { name: 'ideaId', required: true },
+    h('option', { value: '' }, 'בחר את הרעיון שפיתחת'),
+    ideas.map((i) => h('option', { value: i.id }, `${i.title} (${i.likes} לייקים)`))) : null;
+  if (ideaSelect) ideaSelect.value = wanted || draft.ideaId || '';
+  const moreIdeas = h('input', { type: 'search', placeholder: 'לא מוצא? חפש רעיון לפי מילה', 'aria-label': 'חיפוש רעיון' });
+  moreIdeas.addEventListener('change', () => act(null, async () => {
+    const found = (await api(`topics?type=idea&sort=likes&q=${encodeURIComponent(moreIdeas.value)}`)).topics;
+    ideaSelect.replaceChildren(h('option', { value: '' }, found.length ? 'בחר מהתוצאות' : 'לא נמצא'),
+      ...found.map((i) => h('option', { value: i.id }, `${i.title} (${i.likes} לייקים)`)));
+  }));
+
+  const values = (form) => Object.fromEntries(new FormData(form));
+  const error = h('div', { class: 'error', role: 'alert' });
+
+  return [
+    h('h1', null, old ? 'עריכת נושא' : type === 'dev' ? 'פרסום תוכנה שפיתחתי' : 'רעיון חדש לתוכנה'),
+    h('form', {
+      class: 'stack',
+      oninput: (e) => { if (!old && e.currentTarget.elements.title) localStorage.setItem(draftKey, JSON.stringify(values(e.currentTarget))); },
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const form = e.currentTarget;
+        const button = e.submitter;
+        button.disabled = true;
+        error.textContent = '';
+        try {
+          const { id } = await api(old ? `topics/${editId}` : 'topics', { method: old ? 'PUT' : 'POST', body: { ...values(form), type } });
+          if (!old) localStorage.removeItem(draftKey);
+          location.hash = `#/topic/${id}`;
+        } catch (failure) {
+          error.textContent = failure.message;
+          button.disabled = false;
+        }
+      },
+    },
+    ideaSelect ? h('label', null, 'הרעיון', ideaSelect, moreIdeas) : null,
+    h('label', null, 'כותרת', h('input', { name: 'title', required: true, minlength: 4, maxlength: 120, value: draft.title || '' })),
+    h('label', null, 'סוג', h('select', { name: 'tag', value: draft.tag || TAGS[0] }, TAGS.map((t) => h('option', { value: t }, t)))),
+    type === 'dev' ? h('label', null, 'קישור לתוכנה', h('input', { name: 'link', type: 'url', dir: 'ltr', required: true, maxlength: 500, placeholder: 'https://', value: draft.link || '' })) : null,
+    h('label', null, type === 'dev' ? 'מה פיתחת ואיך משתמשים' : 'תאר את הרעיון', h('textarea', { name: 'body', required: true, minlength: 10, maxlength: 8000, rows: 8 }, draft.body || '')),
+    error,
+    h('div', null, h('button', { class: 'btn primary' }, old ? 'שמירה' : 'פרסום'))),
+  ];
+}
+
+/* ---------- משתמשים ---------- */
+
+async function usersView() {
+  const list = h('div', { class: 'users' });
+  const draw = async (search) => {
+    const { users } = await api(`users?q=${encodeURIComponent(search)}`);
+    list.replaceChildren(...(users.length ? users.map((u) => h('a', { class: 'card', href: `#/user/${encodeURIComponent(u.username)}` },
+      avatar(u.username), h('div', null, h('b', null, u.username), u.isAdmin ? h('span', { class: 'hint' }, ' · מנהל') : null,
+        h('div', { class: 'hint' }, `${u.ideas} רעיונות · ${u.developments} פיתוחים · ${u.likes} לייקים`))))
+      : [h('div', { class: 'empty' }, 'לא נמצאו משתמשים')]));
+  };
+  await draw('');
+  return [h('h1', null, 'משתמשים'),
+    h('form', { class: 'toolbar', role: 'search', onsubmit: (e) => { e.preventDefault(); act(e.submitter, () => draw(e.target.q.value.trim())); } },
+      h('input', { type: 'search', name: 'q', placeholder: 'חיפוש לפי שם', 'aria-label': 'חיפוש משתמש', style: 'flex:1' }),
+      h('button', { class: 'btn' }, 'חפש')),
+    list];
+}
+
+async function userView(name, params) {
+  const page = Number(params.get('page')) || 0;
+  const [{ user }, data] = await Promise.all([
+    api(`users/${encodeURIComponent(name)}`),
+    api(`topics?user=${encodeURIComponent(name)}&sort=new&page=${page}`),
+  ]);
+  const other = state.user && state.user.username !== user.username;
+  const go = (n) => { location.hash = hashFor(`user/${encodeURIComponent(name)}`, { page: n || '' }); };
+  return [
+    h('div', { class: 'post' }, avatar(user.username), h('div', { class: 'content' },
+      h('h1', null, user.username),
+      h('div', { class: 'hint' }, `${user.isAdmin ? 'מנהל · ' : ''}הצטרף ${ago(user.createdAt)}${user.blocked ? ' · חסום' : ''}`),
+      h('div', { class: 'actions' },
+        other ? h('a', { class: 'btn primary', href: `#/chat/${encodeURIComponent(user.username)}` }, 'שליחת הודעה') : null,
+        other && state.user.isAdmin && !user.isAdmin ? h('button', { type: 'button', class: 'btn', onclick: (e) => {
+          if (!confirm(user.blocked ? 'לבטל את החסימה?' : `לחסום את ${user.username}?`)) return;
+          act(e.currentTarget, async () => { await api(`users/${encodeURIComponent(name)}/block`, { method: 'POST', body: { blocked: !user.blocked } }); await render(); });
+        } }, user.blocked ? 'ביטול חסימה' : 'חסימה') : null))),
+    h('h2', null, 'נושאים'),
+    data.topics.length ? data.topics.map(topicRow) : h('div', { class: 'empty' }, 'עדיין אין נושאים'),
+    h('div', { class: 'actions' },
+      page > 0 ? h('button', { type: 'button', class: 'btn', onclick: () => go(page - 1) }, 'לעמוד הקודם') : null,
+      data.more ? h('button', { type: 'button', class: 'btn', onclick: () => go(page + 1) }, 'לעמוד הבא') : null),
+  ];
+}
+
+/* ---------- התראות וצ'אט ---------- */
+
+async function notificationsView() {
+  if (!requireLogin()) return [];
+  const { notifications } = await api('notifications');
+  return [h('h1', null, 'התראות'),
+    h('button', { type: 'button', class: 'btn', onclick: (e) => act(e.currentTarget, async () => { await markAllRead(); await render(); }) }, 'סימון הכל כנקרא'),
+    notifications.length ? notifications.map(noteRow) : h('div', { class: 'empty' }, 'אין התראות')];
+}
+
+async function chatsView() {
+  if (!requireLogin()) return [];
+  const { chats } = await api('chats');
+  return [h('h1', null, 'צ\'אטים'),
+    h('p', { class: 'hint' }, 'להתחלת צ\'אט חדש: ', h('a', { href: '#/users' }, 'בוחרים משתמש'), ' ולוחצים "שליחת הודעה".'),
+    chats.length ? chats.map((c) => h('a', { class: `note${c.unread ? ' unread' : ''}`, href: `#/chat/${encodeURIComponent(c.username)}` },
+      avatar(c.username), h('div', { class: 'content' }, h('b', null, c.username),
+        h('div', { class: 'hint' }, `${c.mine ? 'אתה: ' : ''}${c.body.slice(0, 90)} · ${ago(c.createdAt)}`)),
+      h('span', { class: 'dot' }))) : h('div', { class: 'empty' }, 'עדיין אין שיחות')];
+}
+
+async function chatView(name) {
+  if (!requireLogin()) return [];
+  const path = `chats/${encodeURIComponent(name)}`;
+  const data = await api(path);
+  const box = h('div', { class: 'messages', role: 'log', 'aria-label': 'הודעות' });
+  let last = -1;
+  const draw = (messages) => {
+    const newest = messages.length ? messages[messages.length - 1].id : 0;
+    if (newest === last) return;
+    last = newest;
+    box.replaceChildren(...messages.map((m) => h('div', { class: `bubble${m.mine ? ' mine' : ''}` }, m.body, h('time', null, ago(m.createdAt)))));
+    requestAnimationFrame(() => { box.scrollTop = box.scrollHeight; });
+  };
+  draw(data.messages);
+  const input = h('textarea', { rows: 1, maxlength: 2000, required: true, placeholder: 'כתוב הודעה', 'aria-label': 'הודעה' });
+  const form = h('form', { class: 'send', onsubmit: (e) => {
+    e.preventDefault();
+    act(form.querySelector('button'), async () => {
+      await api(path, { method: 'POST', body: { body: input.value } });
+      input.value = '';
+      draw((await api(path)).messages);
+    });
+  } }, input, h('button', { class: 'btn primary' }, 'שליחה'));
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); } });
+  chatTimer = setInterval(() => { if (!document.hidden) api(path).then((d) => draw(d.messages)).catch(() => {}); }, 8000);
+  refreshMe().catch(() => {});
+  return [h('h1', null, 'צ\'אט עם ', userLink(data.username)), box, form];
+}
+
+/* ---------- כניסה וחוקים ---------- */
+
+function loginView() {
+  const error = h('div', { class: 'error', role: 'alert' });
+  let mode = 'login';
+  const form = h('form', { class: 'stack narrow', onsubmit: async (e) => {
+    e.preventDefault();
+    const button = e.submitter;
+    const username = form.elements.username.value.trim();
+    const password = form.elements.password.value;
+    error.textContent = '';
+    if (password.length < 6) { error.textContent = 'הסיסמה צריכה לפחות 6 תווים'; return; }
+    button.disabled = true;
+    try {
+      const data = await api(mode, { method: 'POST', body: { username, key: await passwordKey(username, password) } });
+      localStorage.setItem('token', data.token);
+      await refreshMe();
+      const back = sessionStorage.getItem('returnTo');
+      sessionStorage.removeItem('returnTo');
+      location.hash = back || '#/ideas';
+    } catch (failure) {
+      error.textContent = failure.message;
+      button.disabled = false;
+    }
+  } });
+  const draw = () => {
+    const register = mode === 'register';
+    form.replaceChildren(
+      h('h1', null, register ? 'הרשמה' : 'כניסה'),
+      h('label', null, 'שם משתמש', h('input', { name: 'username', required: true, minlength: 2, maxlength: 20, autocomplete: 'username' })),
+      h('label', null, 'סיסמה', h('input', { name: 'password', type: 'password', required: true, minlength: 6, autocomplete: register ? 'new-password' : 'current-password' })),
+      register ? h('div', { class: 'hint' }, 'שם בלי רווחים. אין שחזור סיסמה, אז כדאי לרשום אותה במקום בטוח.') : null,
+      error,
+      h('button', { class: 'btn primary' }, register ? 'הרשמה' : 'כניסה'),
+      h('button', { type: 'button', class: 'btn link', onclick: () => { mode = register ? 'login' : 'register'; error.textContent = ''; draw(); } },
+        register ? 'יש לי כבר חשבון' : 'אין לי חשבון, להרשמה'),
+    );
+  };
+  draw();
+  return [form];
+}
+
+function rulesView() {
+  return [h('h1', null, 'חוקי הפורום'),
+    h('div', { class: 'box' }, h('ol', null, [
+      'כותבים בשפה נקייה ומכבדת.',
+      'כל רעיון בנושא נפרד, עם כותרת ברורה.',
+      'לפני שפותחים רעיון, מחפשים אם הוא כבר קיים. אם כן, עושים לו לייק.',
+      'מפרסמים רק תוכנה שפיתחתם או שיש לכם רשות לפרסם.',
+      'אסור לפרסם תוכנה מזיקה, או כזו שאוספת מידע בלי ידיעת המשתמש.',
+      'לא מפרסמים פרטים אישיים, שלכם או של אחרים.',
+      'מנהל הפורום רשאי למחוק תוכן ולחסום משתמשים.',
+    ].map((rule) => h('li', null, rule))))];
+}
+
+/* ---------- ניתוב ---------- */
+
+async function render() {
+  const current = ++renderId;
+  clearInterval(chatTimer);
+  $('popup').hidden = true;
+  drawSidebars();
+  const view = $('view');
+  if (!API) {
+    view.replaceChildren(h('div', { class: 'box' }, h('b', null, 'האתר עוד לא מחובר לשרת. '), 'צריך להדביק את כתובת ה-Worker בקובץ config.js.'));
+    return;
+  }
+  const [rawPath, query] = location.hash.slice(2).split('?');
+  const params = new URLSearchParams(query);
+  try {
+    const [page = 'ideas', arg = ''] = rawPath.split('/').map(decodeURIComponent);
+    const views = {
+      '': () => listView('ideas', params),
+      ideas: () => listView('ideas', params),
+      dev: () => listView('dev', params),
+      search: () => listView('search', params),
+      topic: () => topicView(Number(arg)),
+      new: () => editorView(params),
+      edit: () => editorView(params, Number(arg)),
+      users: usersView,
+      user: () => userView(arg, params),
+      notifications: notificationsView,
+      chats: chatsView,
+      chat: () => chatView(arg),
+      login: loginView,
+      rules: rulesView,
+    };
+    const content = await (views[page] || views.ideas)();
+    // אם בינתיים עברו לעמוד אחר, מתעלמים
+    if (current !== renderId) return;
+    view.replaceChildren(...content.flat().filter(Boolean));
+  } catch (error) {
+    if (current === renderId) view.replaceChildren(h('div', { class: 'box error' }, error.message));
+  }
+}
+
+$('forum-name').textContent = CONFIG.name;
+$('forum-slogan').textContent = CONFIG.slogan;
+document.title = CONFIG.name;
+
+document.addEventListener('click', (e) => {
+  const popup = $('popup');
+  if (!popup.hidden && !popup.contains(e.target) && !$('userbar').contains(e.target)) popup.hidden = true;
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('popup').hidden = true; });
+window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); });
+setInterval(() => { if (API && state.user && !document.hidden) refreshMe().catch(() => {}); }, 60000);
+
+(async () => {
+  drawSidebars();
+  if (API) await refreshMe().catch(() => {});
+  render();
+})();

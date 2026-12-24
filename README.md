@@ -1,0 +1,52 @@
+# פורום צמיחה: איך מעלים לאוויר
+
+שני חלקים, שניהם בחינם:
+
+- **השרת והנתונים** ב-Cloudflare (הקובץ `worker/worker.js`).
+- **האתר** ב-GitHub Pages (הקבצים `index.html`, `app.js`, `config.js`, `style.css`, `logo.svg`).
+
+שמות הכפתורים בדשבורדים משתנים מדי פעם. אם משהו לא נמצא, מחפשים שם דומה.
+
+## שלב 1: השרת ב-Cloudflare
+
+1. נכנסים ל-https://dash.cloudflare.com (פותחים חשבון אם אין).
+2. **מסד הנתונים:** בתפריט `Storage & Databases` ואז `D1 SQL Database`, לוחצים `Create`. שם: `tzmicha`.
+3. **השרת:** בתפריט `Workers & Pages` לוחצים `Create`, בוחרים `Start with Hello World`, נותנים שם `tzmicha` ולוחצים `Deploy`.
+4. לוחצים `Edit code`, מוחקים את מה שכתוב, מדביקים את כל התוכן של `worker/worker.js` ולוחצים `Deploy`.
+5. **חיבור המסד לשרת:** בעמוד ה-Worker נכנסים ל-`Bindings`, לוחצים `Add binding`, בוחרים `D1 database`.
+   - Variable name: `DB` (באותיות גדולות, בדיוק כך)
+   - Database: `tzmicha`
+6. מעתיקים את כתובת ה-Worker. היא נראית כך: `https://tzmicha.השם-שלך.workers.dev`
+
+בדיקה: פותחים בדפדפן את הכתובת ובסופה `/api/topics`. אמור להופיע `{"topics":[],"more":false}`.
+
+אין צורך ליצור טבלאות. השרת יוצר אותן לבד.
+
+## שלב 2: כתובת השרת בתוך האתר
+
+פותחים את `config.js` ומדביקים את הכתובת בין הגרשיים, בלי `/` בסוף:
+
+```js
+apiUrl: 'https://tzmicha.השם-שלך.workers.dev',
+```
+
+## שלב 3: האתר ב-GitHub
+
+1. ב-https://github.com לוחצים `New repository`, שם למשל `tzmicha`, בוחרים `Public`, ולוחצים `Create repository`.
+2. לוחצים `uploading an existing file`, גוררים את `index.html`, `app.js`, `config.js`, `style.css`, `logo.svg`, ולוחצים `Commit changes`.
+3. נכנסים ל-`Settings` ואז `Pages`. תחת `Branch` בוחרים `main` ו-`/ (root)` ולוחצים `Save`.
+4. אחרי דקה או שתיים מופיעה שם הכתובת של האתר: `https://השם-שלך.github.io/tzmicha/`
+
+## שלב 4: מיד אחרי ההעלאה
+
+**נרשמים ראשונים.** המשתמש הראשון שנרשם הוא מנהל הפורום, ויכול למחוק נושאים ותגובות ולחסום משתמשים.
+
+מומלץ: ב-Cloudflare, בעמוד ה-Worker, תחת `Settings` ואז `Variables and Secrets`, מוסיפים משתנה `ALLOWED_ORIGIN` עם הערך `https://השם-שלך.github.io` (בלי `/` ובלי שם המאגר).
+
+## טוב לדעת
+
+- **סינון אינטרנט:** צריך ש-`github.io` ו-`workers.dev` יהיו פתוחים אצל הגולשים.
+- **סיסמאות:** אין שחזור סיסמה, כי לא אוספים מייל.
+- **מגבלות החינם:** למסלול החינמי של Cloudflare יש מכסה יומית. לפורום בתחילת דרכו היא אמורה להספיק, ואפשר לעקוב בדשבורד.
+- **שינוי שם הפורום:** בקובץ `config.js`.
+- **חוקי הפורום:** כתבתי נוסח התחלתי. לשינוי, מחפשים `rulesView` בקובץ `app.js`.
