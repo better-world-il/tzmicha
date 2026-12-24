@@ -1,5 +1,6 @@
 // פורום צמיחה: השרת (Cloudflare Worker + D1)
 // צריך חיבור D1 בשם DB. הטבלאות נוצרות לבד בפעם הראשונה.
+// אימות טלפון (אופציונלי): שני Secrets בשם VERIFY_PHONE (מספר המערכת בימות המשיח) ו-YEMOT_SECRET (סיסמה שאתם בוחרים).
 // אופציונלי: משתנה ALLOWED_ORIGIN (למשל https://name.github.io) כדי שרק האתר שלך יוכל לפנות לשרת מדפדפן.
 
 const SCHEMA = [
@@ -24,6 +25,8 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS messages_from ON messages (from_id, to_id)`,
   `CREATE TABLE IF NOT EXISTS rate (k TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS rate_k ON rate (k, created_at)`,
+  `CREATE TABLE IF NOT EXISTS phone_codes (phone_hash TEXT PRIMARY KEY, code TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS user_phones (phone_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL)`,
 ];
 
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
@@ -92,6 +95,58 @@ function authInput(body) {
   if (!/^[\p{L}\p{N}_-]+$/u.test(username)) fail(400, 'בשם משתמש מותר: אותיות, מספרים, מקף וקו תחתון (בלי רווחים)');
   if (typeof body.key !== 'string' || !/^[0-9a-f]{64}$/.test(body.key)) fail(400, 'סיסמה לא תקינה');
   return { username, key: body.key };
+}
+
+/* ---------- אימות טלפון ---------- */
+
+// הנרשם מתקשר למערכת, היא מזהה את המספר ומקריאה לו קוד, והוא מקליד את הקוד באתר.
+// לא יוצאות שיחות מהמערכת, ולכן לא נצרכות יחידות.
+const phoneRequired = (env) => !!(env.VERIFY_PHONE && env.YEMOT_SECRET);
+const CODE_MS = 10 * 60 * 1000;
+const CODE_ATTEMPTS = 5;
+
+function normalizePhone(value) {
+  const digits = String(value || '').replace(/\D/g, '').replace(/^972/, '0');
+  return /^0\d{8,9}$/.test(digits) ? digits : null;
+}
+
+// שומרים רק גיבוב של המספר, לא את המספר עצמו
+const phoneHash = (env, phone) => sha256(`${env.YEMOT_SECRET}:${phone}`);
+const phoneTaken = async (env, hash) => !!(await one(env, 'SELECT 1 AS x FROM user_phones WHERE phone_hash = ?', hash));
+
+// מחזיר את גיבוב המספר אם הקוד נכון
+async function checkPhoneCode(env, body) {
+  const phone = normalizePhone(body.phone);
+  if (!phone) fail(400, 'מספר הטלפון לא תקין');
+  const hash = await phoneHash(env, phone);
+  if (await phoneTaken(env, hash)) fail(409, 'המספר הזה כבר רשום בפורום');
+  // כל ניסיון נספר לפני ההשוואה, כדי שאי אפשר יהיה לנחש את הקוד
+  const counted = await run(env, 'UPDATE phone_codes SET attempts = attempts + 1 WHERE phone_hash = ? AND attempts < ? AND created_at > ?',
+    hash, CODE_ATTEMPTS, Date.now() - CODE_MS);
+  if (!counted.meta.changes) fail(400, 'אין קוד בתוקף למספר הזה. התקשרו שוב לקבלת קוד');
+  const row = await one(env, 'SELECT code FROM phone_codes WHERE phone_hash = ?', hash);
+  if (row.code !== String(body.code || '').trim()) fail(400, 'הקוד שגוי');
+  return hash;
+}
+
+// הפנייה מגיעה משלוחת API בימות המשיח. התשובה היא פקודות טקסט למערכת הטלפונית.
+async function yemotCall(env, request, url) {
+  const params = new URLSearchParams(url.search);
+  if (request.method === 'POST') for (const [k, v] of new URLSearchParams(await request.text())) params.append(k, v);
+  const answer = (message) => new Response(message, { headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } });
+  if (!phoneRequired(env) || params.get('key') !== env.YEMOT_SECRET) return new Response('forbidden', { status: 403 });
+  if (params.get('hangup') === 'yes') return answer('ok');
+  // בטקסט להקראה אסורים נקודה ומקף, כי הם מפרידים בין הודעות
+  const say = (messages) => answer(`id_list_message=${messages}&go_to_folder=hangup`);
+  const phone = normalizePhone(params.get('ApiPhone'));
+  if (!phone) return say('t-לא זוהה מספר טלפון אנא התקשרו ממספר לא חסוי');
+  const hash = await phoneHash(env, phone);
+  if (await phoneTaken(env, hash)) return say('t-המספר הזה כבר רשום בפורום');
+  try { await limit(env, `call:${hash}`, 10, 60); } catch { return say('t-יותר מדי ניסיונות אנא נסו מאוחר יותר'); }
+  const code = String(1000 + (crypto.getRandomValues(new Uint16Array(1))[0] % 9000));
+  await run(env, 'DELETE FROM phone_codes WHERE created_at < ?', Date.now() - CODE_MS);
+  await run(env, 'INSERT OR REPLACE INTO phone_codes (phone_hash, code, attempts, created_at) VALUES (?, ?, 0, ?)', hash, code, Date.now());
+  return say(`t-קוד האימות שלכם הוא.d-${code}.t-שוב.d-${code}.t-הקלידו אותו באתר`);
 }
 
 const TOPIC_COLUMNS = `t.id, t.type, t.title, t.tag, t.link, t.idea_id AS ideaId, t.created_at AS createdAt, t.updated_at AS updatedAt,
@@ -225,17 +280,26 @@ async function route(env, request, url) {
   const ip = request.headers.get('CF-Connecting-IP') || 'local';
 
   if (method === 'POST' && section === 'register') {
-    const { username, key } = authInput(await readBody());
+    const body = await readBody();
+    const { username, key } = authInput(body);
     if (username.length < 3 || username.length > 16) fail(400, 'שם משתמש: בין 3 ל-16 תווים');
     await limit(env, `register:${await sha256(ip)}`, 10, 60);
     if (await one(env, 'SELECT 1 AS x FROM users WHERE username = ?', username)) fail(409, 'שם המשתמש תפוס');
+    const verifiedPhone = phoneRequired(env) ? await checkPhoneCode(env, body) : null;
     const salt = randomHex(16);
     // המשתמש הראשון שנרשם הוא מנהל הפורום
     await run(env, `INSERT INTO users (username, pass_hash, salt, is_admin, created_at)
       VALUES (?, ?, ?, (SELECT CASE WHEN EXISTS (SELECT 1 FROM users) THEN 0 ELSE 1 END), ?)`,
       username, await sha256(salt + key), salt, Date.now());
-    return startSession(env, await findUser(env, username));
+    const user = await findUser(env, username);
+    if (verifiedPhone) {
+      await run(env, 'INSERT INTO user_phones (phone_hash, user_id) VALUES (?, ?)', verifiedPhone, user.id);
+      await run(env, 'DELETE FROM phone_codes WHERE phone_hash = ?', verifiedPhone);
+    }
+    return startSession(env, user);
   }
+
+  if (method === 'GET' && section === 'signup') return { phoneRequired: phoneRequired(env), callTo: phoneRequired(env) ? env.VERIFY_PHONE : null };
 
   if (method === 'POST' && section === 'login') {
     const { username, key } = authInput(await readBody());
@@ -392,7 +456,9 @@ export default {
         await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
         schemaReady = true;
       }
-      return reply(await route(env, request, new URL(request.url)));
+      const url = new URL(request.url);
+      if (url.pathname === '/api/yemot') return await yemotCall(env, request, url);
+      return reply(await route(env, request, url));
     } catch (error) {
       if (error instanceof HttpError) return reply({ error: error.message }, error.status);
       console.error(error);
