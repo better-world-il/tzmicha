@@ -199,10 +199,11 @@ async function adminTrashTab() {
 async function adminImagesTab(params) {
   const page = Number(params.get('page')) || 0;
   const data = await api(`admin/images?page=${page}`);
-  if (!data.configured) return [h('div', { class: 'empty' }, 'העלאת תמונות עוד לא הופעלה: חסר בשרת מפתח הגישה ל-GitHub')];
+  const mb = (bytes) => Math.round(bytes / 1048576 * 10) / 10;
   if (!data.images.length) return [h('div', { class: 'empty' }, 'עדיין לא הועלו תמונות')];
   const go = (n) => { location.hash = hashFor('admin/images', { page: n || '' }); };
   return [
+    h('p', { class: 'hint' }, `אחסון תמונות: ${mb(data.used)} מתוך ${mb(data.limit)}MB`),
     h('div', { class: 'gallery' }, data.images.map((image) => h('figure', null,
       h('a', { href: image.url, target: '_blank', rel: 'noopener noreferrer' }, h('img', { src: image.url, alt: '', loading: 'lazy' })),
       h('figcaption', { class: 'hint' }, userLink(image.username), ` · ${ago(image.createdAt)} · ${Math.ceil(image.size / 1024)}KB`),

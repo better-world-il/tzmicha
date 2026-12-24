@@ -284,17 +284,15 @@ function editor(area) {
   const picker = h('input', { type: 'file', accept: 'image/*', multiple: true, hidden: true });
   picker.addEventListener('input', (e) => e.stopPropagation());
   picker.addEventListener('change', (e) => { e.stopPropagation(); const files = images(picker.files); picker.value = ''; upload(files); });
-  if (state.images) {
-    area.addEventListener('paste', (e) => {
-      const files = images([...e.clipboardData.items].filter((i) => i.kind === 'file').map((i) => i.getAsFile()));
-      if (files.length) { e.preventDefault(); upload(files); }
-    });
-    area.addEventListener('dragover', (e) => { if ([...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
-    area.addEventListener('drop', (e) => {
-      const files = images(e.dataTransfer.files);
-      if (files.length) { e.preventDefault(); upload(files); }
-    });
-  }
+  area.addEventListener('paste', (e) => {
+    const files = images([...e.clipboardData.items].filter((i) => i.kind === 'file').map((i) => i.getAsFile()));
+    if (files.length) { e.preventDefault(); upload(files); }
+  });
+  area.addEventListener('dragover', (e) => { if ([...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
+  area.addEventListener('drop', (e) => {
+    const files = images(e.dataTransfer.files);
+    if (files.length) { e.preventDefault(); upload(files); }
+  });
 
   let root;
   const showPreview = (on) => {
@@ -313,7 +311,7 @@ function editor(area) {
     tool('code', 'קוד', () => (area.value.slice(area.selectionStart, area.selectionEnd).includes('\n') || area.selectionStart === area.selectionEnd
       ? block('```\n', '\n```', 'קוד') : wrap('`', '`', 'קוד'))),
     tool('link', 'קישור', () => { const url = address('כתובת הקישור'); if (url) wrap('[', `](${url})`, 'טקסט הקישור'); }),
-    state.images ? tool('upload', 'העלאת תמונה (אפשר גם להדביק או לגרור)', () => picker.click()) : null,
+    tool('upload', 'העלאת תמונה (אפשר גם להדביק או לגרור)', () => picker.click()),
     picker,
     tool('image', 'תמונה מקישור', () => { const url = address('כתובת התמונה'); if (url) wrap('![', `](${url})`, 'תיאור התמונה'); }),
     color,

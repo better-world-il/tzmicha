@@ -6,7 +6,7 @@ const API = CONFIG.apiUrl.replace(/\/+$/, '');
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
 const $ = (id) => document.getElementById(id);
 
-const state = { user: null, notifications: 0, messages: 0, banner: '', warnings: [], openReports: 0, images: false };
+const state = { user: null, notifications: 0, messages: 0, banner: '', warnings: [], openReports: 0 };
 const isStaff = () => !!state.user && !!(state.user.isAdmin || state.user.isMod);
 let renderId = 0;
 let chatTimer = null;
@@ -164,7 +164,6 @@ async function refreshMe() {
   state.notifications = data.unreadNotifications;
   state.messages = data.unreadMessages;
   state.banner = data.banner || '';
-  state.images = !!data.images;
   state.warnings = data.warnings || [];
   state.openReports = data.openReports || 0;
   drawSidebars();
