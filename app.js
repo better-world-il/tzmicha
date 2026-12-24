@@ -519,6 +519,7 @@ function loginView() {
     const password = form.elements.password.value;
     error.textContent = '';
     if (password.length < 6) { error.textContent = 'הסיסמה צריכה לפחות 6 תווים'; return; }
+    if (mode === 'register' && password !== form.elements.confirm.value) { error.textContent = 'שתי הסיסמאות לא זהות'; return; }
     button.disabled = true;
     try {
       const data = await api(mode, { method: 'POST', body: { username, key: await passwordKey(username, password) } });
@@ -534,15 +535,19 @@ function loginView() {
   } });
   const draw = () => {
     const register = mode === 'register';
+    const field = (label, hint, attrs) => h('label', null, label, h('input', { required: true, ...attrs }), hint ? h('span', { class: 'hint' }, hint) : null);
     form.replaceChildren(...[
       h('h1', null, register ? 'הרשמה' : 'כניסה'),
-      h('label', null, 'שם משתמש', h('input', { name: 'username', required: true, minlength: 2, maxlength: 20, autocomplete: 'username' })),
-      h('label', null, 'סיסמה', h('input', { name: 'password', type: 'password', required: true, minlength: 6, autocomplete: register ? 'new-password' : 'current-password' })),
-      register ? h('div', { class: 'hint' }, 'שם בלי רווחים. אין שחזור סיסמה, אז כדאי לרשום אותה במקום בטוח.') : null,
+      field('שם משתמש', register ? 'שם ייחודי בין 3 ל-16 תווים, בלי רווחים. משתמשים אחרים יכולים לתייג אתכם באמצעות @ ושם המשתמש.' : null,
+        { name: 'username', placeholder: 'הכניסו שם משתמש', minlength: register ? 3 : 2, maxlength: register ? 16 : 20, autocomplete: 'username' }),
+      field('סיסמה', register ? 'לפחות 6 תווים. אין שחזור סיסמה, אז כדאי לרשום אותה במקום בטוח.' : null,
+        { name: 'password', type: 'password', placeholder: 'הכניסו סיסמה', minlength: 6, autocomplete: register ? 'new-password' : 'current-password' }),
+      register ? field('אימות סיסמה', null, { name: 'confirm', type: 'password', placeholder: 'אימות סיסמה', autocomplete: 'new-password' }) : null,
       error,
-      h('button', { class: 'btn primary' }, register ? 'הרשמה' : 'כניסה'),
-      h('button', { type: 'button', class: 'btn link', onclick: () => { mode = register ? 'login' : 'register'; error.textContent = ''; draw(); } },
-        register ? 'יש לי כבר חשבון' : 'אין לי חשבון, להרשמה'),
+      h('button', { class: 'btn primary' }, register ? 'הרשמו עכשיו' : 'כניסה'),
+      h('div', { class: 'switch' }, register ? 'כבר יש לכם חשבון?' : 'אין לכם חשבון?'),
+      h('button', { type: 'button', class: 'btn', onclick: () => { mode = register ? 'login' : 'register'; error.textContent = ''; draw(); } },
+        register ? 'התחברות' : 'הרשמה'),
     ].filter(Boolean));
   };
   draw();

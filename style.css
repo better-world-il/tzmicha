@@ -80,6 +80,8 @@ form.stack label { display: flex; flex-direction: column; gap: 4px; font-weight:
 form.stack input, form.stack textarea, form.stack select { border: 1px solid #cfd4da; border-radius: 6px; padding: 9px 11px; background: #fff; font-weight: 400; width: 100%; }
 textarea { resize: vertical; min-height: 110px; }
 .narrow { max-width: 380px; margin: 20px auto; }
+.narrow h1 { text-align: center; }
+.switch { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 18px; }
 .hint { color: var(--muted); font-size: 13px; font-weight: 400; }
 .error { color: #b3261e; font-weight: 600; }
 .empty { text-align: center; color: var(--muted); padding: 50px 10px; }
