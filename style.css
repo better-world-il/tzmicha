@@ -167,3 +167,32 @@ textarea { resize: vertical; min-height: 110px; }
   .row > .avatar { display: none; }
   .row > .title { grid-column: 1 / -1; }
 }
+
+/* ניהול */
+.box.banner { border-color: #b9d3f8; background: var(--blue-soft); }
+.box.warning { border-color: #e8b4b0; background: #fdf0ef; }
+.tag.pinned { color: var(--blue); background: var(--blue-soft); }
+.admin-tabs { display: flex; flex-wrap: wrap; gap: 6px; border-bottom: 1px solid var(--line); padding-bottom: 8px; margin-bottom: 16px; }
+.admin-tabs a { display: inline-flex; gap: 6px; align-items: center; border-radius: 6px; padding: 5px 14px; color: var(--muted); font-weight: 600; }
+.admin-tabs a.active { background: #e9ecef; color: var(--text); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+.tile { border: 1px solid var(--line); border-radius: 8px; padding: 12px; color: var(--muted); font-size: 13px; }
+.tile b { display: block; font-size: 28px; font-weight: 600; color: var(--text); }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 16px; }
+.chart { border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }
+.chart h3, .box h3 { margin: 0 0 4px; font-size: 15px; }
+.chart-max, .axis { color: var(--muted); font-size: 11px; }
+.bars { display: flex; gap: 2px; height: 110px; border-bottom: 1px solid #cfd4da; }
+.col { flex: 1; display: flex; align-items: flex-end; justify-content: center; }
+.col:hover, .col:focus-visible { background: var(--side); }
+.bar { width: 100%; max-width: 24px; background: #2a78d6; border-radius: 4px 4px 0 0; }
+.axis { display: flex; justify-content: space-between; margin-bottom: 6px; }
+.table-wrap { overflow-x: auto; }
+.table { border-collapse: collapse; width: 100%; font-size: 14px; }
+.table th, .table td { border-bottom: 1px solid var(--line); padding: 7px 8px; text-align: right; }
+.excerpt { border-right: 4px solid var(--line); margin: 8px 0; padding: 2px 12px; color: var(--muted); }
+.dialog { border: 1px solid #cfd4da; border-radius: 10px; padding: 16px; width: 420px; max-width: calc(100vw - 24px); max-height: 90vh; color: var(--text); }
+.dialog::backdrop { background: rgba(0, 0, 0, .35); }
+.dialog-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.dialog-head h2 { margin: 0; overflow-wrap: anywhere; }
+form.stack.dialog-part { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }

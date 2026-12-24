@@ -6,7 +6,8 @@ const API = CONFIG.apiUrl.replace(/\/+$/, '');
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
 const $ = (id) => document.getElementById(id);
 
-const state = { user: null, notifications: 0, messages: 0 };
+const state = { user: null, notifications: 0, messages: 0, banner: '', warnings: [], openReports: 0 };
+const isStaff = () => !!state.user && !!(state.user.isAdmin || state.user.isMod);
 let renderId = 0;
 let chatTimer = null;
 
@@ -38,6 +39,7 @@ const ICONS = {
   search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16M21 21l-4.3-4.3',
   login: 'M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3',
   reply: 'M9 17l-5-5 5-5M4 12h11a5 5 0 0 1 5 5v2',
+  shield: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',
   logout: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
 };
 
@@ -139,6 +141,7 @@ function drawSidebars() {
     item('external', CONFIG.externalForum.title, { href: CONFIG.externalForum.url, target: '_blank' }),
     item('users', 'צפייה במשתמשים', { href: '#/users', active: page === 'users' }),
     item('rules', 'חוקי הפורום', { href: '#/rules', active: page === 'rules' }),
+    ...(isStaff() ? [item('shield', 'ניהול', { href: '#/admin', active: page === 'admin', badge: state.openReports })] : []),
   );
   const name = state.user && state.user.username;
   $('userbar').replaceChildren(...(name ? [
@@ -158,14 +161,31 @@ async function refreshMe() {
   state.user = data.user;
   state.notifications = data.unreadNotifications;
   state.messages = data.unreadMessages;
+  state.banner = data.banner || '';
+  state.warnings = data.warnings || [];
+  state.openReports = data.openReports || 0;
   drawSidebars();
+  drawNotices();
+}
+
+// אזהרות מהצוות והודעת המנהל בראש האתר
+function drawNotices() {
+  $('notices').replaceChildren(
+    ...state.warnings.map((w) => h('div', { class: 'box warning', role: 'alert' }, h('b', null, 'אזהרה מצוות הפורום: '), w.reason,
+      h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn', onclick: (e) => act(e.currentTarget, async () => {
+        await api(`warnings/${w.id}/seen`, { method: 'POST' });
+        await refreshMe();
+      }) }, 'קראתי והבנתי')))),
+    ...(state.banner ? [h('div', { class: 'box banner' }, state.banner)] : []),
+  );
 }
 
 async function logout() {
   await api('logout', { method: 'POST' }).catch(() => {});
   localStorage.removeItem('token');
-  Object.assign(state, { user: null, notifications: 0, messages: 0 });
+  Object.assign(state, { user: null, notifications: 0, messages: 0, warnings: [], openReports: 0 });
   drawSidebars();
+  drawNotices();
   location.hash = '#/ideas';
   render();
 }
@@ -239,7 +259,8 @@ function topicRow(topic) {
   return h('article', { class: 'row' },
     avatar(topic.author),
     h('div', { class: 'title' },
-      h('h3', null, tagBadge(topic.tag), topic.developments ? h('span', { class: 'tag done' }, 'פותח') : null,
+      h('h3', null, topic.pinned ? h('span', { class: 'tag pinned' }, 'נעוץ') : null, topic.locked ? h('span', { class: 'tag t4' }, 'נעול') : null,
+        tagBadge(topic.tag), topic.developments ? h('span', { class: 'tag done' }, 'פותח') : null,
         h('a', { href: `#/topic/${topic.id}` }, topic.title)),
       h('div', { class: 'meta' }, userLink(topic.author), h('span', null, ago(topic.createdAt)), topic.type === 'dev' ? h('span', null, 'פיתוח') : null)),
     likeButton, stat(topic.replies, 'תגובות'), stat(topic.views, 'צפיות'),
@@ -292,7 +313,14 @@ async function topicView(id) {
   const data = await api(`topics/${id}${sessionStorage.getItem(seen) ? '' : '?view=1'}`);
   sessionStorage.setItem(seen, '1');
   const { topic, replies, developments, idea } = data;
-  const mine = (author) => state.user && (state.user.username === author || state.user.isAdmin);
+  const mine = (author) => state.user && (state.user.username === author || isStaff());
+  const canReply = !topic.locked || isStaff();
+  const report = (kind, itemId, author) => (state.user && state.user.username !== author
+    ? h('button', { type: 'button', class: 'btn link', onclick: () => reportDialog(kind, itemId) }, 'דיווח') : null);
+  const flag = (action, on, label) => h('button', { type: 'button', class: 'btn', onclick: (e) => act(e.currentTarget, async () => {
+    await api(`topics/${topic.id}/${action}`, { method: 'POST', body: { on } });
+    await render();
+  }) }, label);
 
   const likeButton = h('button', { type: 'button', onclick: (e) => likeTopic(topic, e.currentTarget, drawLike) });
   const drawLike = () => {
@@ -324,8 +352,8 @@ async function topicView(id) {
     replyBox.focus();
     replyBox.setSelectionRange(replyBox.value.length, replyBox.value.length);
   };
-  const replyArrow = (author) => h('button', { type: 'button', class: 'tool reply-arrow', title: 'תגובה', 'aria-label': `תגובה ל${author}`, onclick: () => openReply(author) }, icon('reply'));
-  if (state.user) {
+  const replyArrow = (author) => canReply && h('button', { type: 'button', class: 'tool reply-arrow', title: 'תגובה', 'aria-label': `תגובה ל${author}`, onclick: () => openReply(author) }, icon('reply'));
+  if (state.user && canReply) {
     composer = h('form', { class: 'stack reply-composer', hidden: true, onsubmit: (e) => {
       e.preventDefault();
       act(e.submitter, async () => {
@@ -340,8 +368,13 @@ async function topicView(id) {
   }
 
   return [
-    h('h1', null, tagBadge(topic.tag), developments.length ? h('span', { class: 'tag done' }, 'פותח') : null, topic.title),
-    h('div', { class: 'toolbar' }, h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'btn primary', onclick: () => openReply() }, 'תגובה')),
+    h('h1', null, topic.pinned ? h('span', { class: 'tag pinned' }, 'נעוץ') : null, topic.locked ? h('span', { class: 'tag t4' }, 'נעול') : null,
+      tagBadge(topic.tag), developments.length ? h('span', { class: 'tag done' }, 'פותח') : null, topic.title),
+    h('div', { class: 'toolbar' },
+      isStaff() ? flag('pin', !topic.pinned, topic.pinned ? 'ביטול נעיצה' : 'נעיצה') : null,
+      isStaff() ? flag('lock', !topic.locked, topic.locked ? 'פתיחה לתגובות' : 'נעילה') : null,
+      h('span', { class: 'spacer' }),
+      canReply ? h('button', { type: 'button', class: 'btn primary', onclick: () => openReply() }, 'תגובה') : h('span', { class: 'hint' }, 'הנושא נעול לתגובות')),
     idea ? h('div', { class: 'box' }, 'פותח לפי הרעיון: ', h('a', { href: `#/topic/${idea.id}` }, idea.title)) : null,
     developments.length ? h('div', { class: 'box done' }, h('b', null, 'הרעיון הזה פותח!'), developments.map((d) =>
       h('div', null, h('a', { href: `#/topic/${d.id}` }, d.title), ' · מאת ', userLink(d.author)))) : null,
@@ -353,12 +386,14 @@ async function topicView(id) {
         h('span', { class: 'hint', dir: 'ltr', style: 'display:block' }, topic.link)) : null,
       h('div', { class: 'actions' }, replyArrow(topic.author), likeButton,
         topic.type === 'idea' ? h('a', { class: 'btn', href: `#/new?type=dev&idea=${topic.id}` }, 'פיתחתי את זה') : null,
-        mine(topic.author) ? h('a', { class: 'btn link', href: `#/edit/${topic.id}` }, 'עריכה') : null,
+        state.user && (state.user.username === topic.author || state.user.isAdmin) ? h('a', { class: 'btn link', href: `#/edit/${topic.id}` }, 'עריכה') : null,
+        report('topic', topic.id, topic.author),
         mine(topic.author) ? remove(`topics/${topic.id}`, 'למחוק את הנושא?', () => { location.hash = topic.type === 'dev' ? '#/dev' : '#/ideas'; }) : null))),
     h('h2', null, `תגובות (${replies.length})`),
     replies.map((r) => h('article', { class: 'post' }, avatar(r.author), h('div', { class: 'content' },
       h('div', { class: 'meta' }, userLink(r.author), h('span', null, ago(r.createdAt)),
-        mine(r.author) ? remove(`replies/${r.id}`, 'למחוק את התגובה?', render) : null),
+        mine(r.author) ? remove(`replies/${r.id}`, 'למחוק את התגובה?', render) : null,
+        report('reply', r.id, r.author)),
       richText(r.body),
       h('div', { class: 'actions' }, replyArrow(r.author))))),
     composer,
@@ -443,7 +478,7 @@ async function usersView() {
   const draw = async (search) => {
     const { users } = await api(`users?q=${encodeURIComponent(search)}`);
     list.replaceChildren(...(users.length ? users.map((u) => h('a', { class: 'card', href: `#/user/${encodeURIComponent(u.username)}` },
-      avatar(u.username), h('div', null, h('b', null, u.username), u.isAdmin ? h('span', { class: 'hint' }, ' · מנהל') : null,
+      avatar(u.username), h('div', null, h('b', null, u.username), u.isAdmin || u.isMod ? h('span', { class: 'hint' }, u.isAdmin ? ' · מנהל' : ' · מנחה') : null,
         h('div', { class: 'hint' }, `${u.ideas} רעיונות · ${u.developments} פיתוחים · ${u.likes} לייקים`))))
       : [h('div', { class: 'empty' }, 'לא נמצאו משתמשים')]));
   };
@@ -466,13 +501,10 @@ async function userView(name, params) {
   return [
     h('div', { class: 'post' }, avatar(user.username), h('div', { class: 'content' },
       h('h1', null, user.username),
-      h('div', { class: 'hint' }, `${user.isAdmin ? 'מנהל · ' : ''}הצטרף ${ago(user.createdAt)}${user.blocked ? ' · חסום' : ''}`),
+      h('div', { class: 'hint' }, `${user.isAdmin ? 'מנהל · ' : user.isMod ? 'מנחה · ' : ''}הצטרף ${ago(user.createdAt)}${user.blocked ? ' · חסום' : ''}`),
       h('div', { class: 'actions' },
         other ? h('a', { class: 'btn primary', href: `#/chat/${encodeURIComponent(user.username)}` }, 'שליחת הודעה') : null,
-        other && state.user.isAdmin && !user.isAdmin ? h('button', { type: 'button', class: 'btn', onclick: (e) => {
-          if (!confirm(user.blocked ? 'לבטל את החסימה?' : `לחסום את ${user.username}?`)) return;
-          act(e.currentTarget, async () => { await api(`users/${encodeURIComponent(name)}/block`, { method: 'POST', body: { blocked: !user.blocked } }); await render(); });
-        } }, user.blocked ? 'ביטול חסימה' : 'חסימה') : null))),
+        other && isStaff() ? h('button', { type: 'button', class: 'btn', onclick: () => manageUser(user) }, 'פעולות ניהול') : null))),
     h('h2', null, 'נושאים'),
     data.topics.length ? data.topics.map(topicRow) : h('div', { class: 'empty' }, 'עדיין אין נושאים'),
     h('div', { class: 'actions' },
@@ -598,17 +630,9 @@ async function loginView() {
   return [form];
 }
 
-function rulesView() {
-  return [h('h1', null, 'חוקי הפורום'),
-    h('div', { class: 'box' }, h('ol', null, [
-      'כותבים בשפה נקייה ומכבדת.',
-      'כל רעיון בנושא נפרד, עם כותרת ברורה.',
-      'לפני שפותחים רעיון, מחפשים אם הוא כבר קיים. אם כן, עושים לו לייק.',
-      'מפרסמים רק תוכנה שפיתחתם או שיש לכם רשות לפרסם.',
-      'אסור לפרסם תוכנה מזיקה, או כזו שאוספת מידע בלי ידיעת המשתמש.',
-      'לא מפרסמים פרטים אישיים, שלכם או של אחרים.',
-      'מנהל הפורום רשאי למחוק תוכן ולחסום משתמשים.',
-    ].map((rule) => h('li', null, rule))))];
+async function rulesView() {
+  const { rules } = await api('site');
+  return [h('h1', null, 'חוקי הפורום'), h('div', { class: 'box' }, h('ol', null, rules.map((rule) => h('li', null, rule))))];
 }
 
 /* ---------- ניתוב ---------- */
@@ -642,6 +666,7 @@ async function render() {
       chat: () => chatView(arg),
       login: loginView,
       rules: rulesView,
+      admin: () => adminView(arg, params),
     };
     const content = await (views[page] || views.ideas)();
     // אם בינתיים עברו לעמוד אחר, מתעלמים
