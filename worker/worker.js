@@ -98,9 +98,10 @@ function link(value) {
 
 async function limit(env, key, max, minutes) {
   const now = Date.now();
-  const row = await one(env, 'SELECT COUNT(*) AS n FROM rate WHERE k = ? AND created_at > ?', key, now - minutes * 60000);
-  if (row.n >= max) fail(429, 'יותר מדי פעולות. נסה שוב בעוד כמה דקות');
-  await run(env, 'INSERT INTO rate (k, created_at) VALUES (?, ?)', key, now);
+  // בדיקה ורישום בפנייה אחת למסד: השורה נרשמת רק אם עוד לא הגיעו למכסה
+  const added = await run(env, `INSERT INTO rate (k, created_at)
+    SELECT ?, ? WHERE (SELECT COUNT(*) FROM rate WHERE k = ? AND created_at > ?) < ?`, key, now, key, now - minutes * 60000, max);
+  if (!added.meta.changes) fail(429, 'יותר מדי פעולות. נסה שוב בעוד כמה דקות');
   if (Math.random() < 0.01) await run(env, 'DELETE FROM rate WHERE created_at < ?', now - 86400000);
 }
 
@@ -285,14 +286,19 @@ async function findTopic(env, id) {
 }
 
 async function getTopic(env, id, me, countView) {
-  if (countView) await run(env, 'UPDATE topics SET views = views + 1 WHERE id = ? AND deleted = 0', id);
-  const topic = await one(env, `SELECT ${TOPIC_COLUMNS}, t.body FROM topics t JOIN users u ON u.id = t.user_id
-    WHERE t.id = ? AND t.deleted = 0`, me ? me.id : 0, id);
+  // batch שולח את כל השאילתות למסד בפנייה אחת, והן רצות לפי הסדר
+  const results = await env.DB.batch([
+    ...(countView ? [q(env, 'UPDATE topics SET views = views + 1 WHERE id = ? AND deleted = 0', id)] : []),
+    q(env, `SELECT ${TOPIC_COLUMNS}, t.body FROM topics t JOIN users u ON u.id = t.user_id
+      WHERE t.id = ? AND t.deleted = 0`, me ? me.id : 0, id),
+    q(env, `SELECT r.id, r.body, r.created_at AS createdAt, u.username AS author
+      FROM replies r JOIN users u ON u.id = r.user_id WHERE r.topic_id = ? AND r.deleted = 0 ORDER BY r.id LIMIT 500`, id),
+    q(env, `SELECT t.id, t.title, t.link, u.username AS author FROM topics t JOIN users u ON u.id = t.user_id
+      WHERE t.idea_id = ? AND t.deleted = 0 ORDER BY t.id`, id),
+  ]);
+  const [found, replies, developments] = results.slice(-3).map((r) => r.results);
+  const topic = found[0];
   if (!topic) fail(404, 'הנושא לא נמצא');
-  const replies = await all(env, `SELECT r.id, r.body, r.created_at AS createdAt, u.username AS author
-    FROM replies r JOIN users u ON u.id = r.user_id WHERE r.topic_id = ? AND r.deleted = 0 ORDER BY r.id LIMIT 500`, id);
-  const developments = await all(env, `SELECT t.id, t.title, t.link, u.username AS author FROM topics t JOIN users u ON u.id = t.user_id
-    WHERE t.idea_id = ? AND t.deleted = 0 ORDER BY t.id`, id);
   const idea = topic.ideaId
     ? await one(env, 'SELECT id, title FROM topics WHERE id = ? AND deleted = 0', topic.ideaId) : null;
   return { topic, replies, developments, idea };
@@ -353,10 +359,9 @@ async function toggleLike(env, id, me) {
 }
 
 async function addReply(env, id, body, me) {
-  const topic = await findTopic(env, id);
-  if (topic.locked && !isStaff(me)) fail(403, 'הנושא נעול לתגובות');
   const content = text(body.body, 'תגובה', 1, 4000);
-  await checkWords(env, content);
+  const [topic] = await Promise.all([findTopic(env, id), checkWords(env, content)]);
+  if (topic.locked && !isStaff(me)) fail(403, 'הנושא נעול לתגובות');
   await limit(env, `reply:${me.id}`, 30, 10);
   const reasons = await inspectText(env, content);
   return reasons.length ? hold(env, 'reply', me, { topicId: id, content }, reasons) : publishReply(env, topic, content, me.id);
@@ -365,9 +370,13 @@ async function addReply(env, id, body, me) {
 async function publishReply(env, topic, content, userId) {
   const id = topic.id;
   const now = Date.now();
-  await run(env, 'INSERT INTO replies (topic_id, user_id, body, created_at) VALUES (?, ?, ?, ?)', id, userId, content, now);
-  await run(env, 'UPDATE topics SET last_activity = ? WHERE id = ?', now, id);
-  await notify(env, topic.user_id, userId, 'reply', id);
+  await env.DB.batch([
+    q(env, 'INSERT INTO replies (topic_id, user_id, body, created_at) VALUES (?, ?, ?, ?)', id, userId, content, now),
+    q(env, 'UPDATE topics SET last_activity = ? WHERE id = ?', now, id),
+    // בלי התראה למי שמגיב בנושא של עצמו
+    ...(topic.user_id === userId ? [] : [q(env, "INSERT INTO notifications (user_id, actor_id, type, topic_id, created_at) VALUES (?, ?, 'reply', ?, ?)",
+      topic.user_id, userId, id, now)]),
+  ]);
   // תיוג @שם בתוך תגובה
   const names = [...new Set([...content.matchAll(/@([\p{L}\p{N}_-]{2,20})/gu)].map((m) => m[1]))].slice(0, 5);
   for (const name of names) {
@@ -887,17 +896,18 @@ async function route(env, request, url) {
   }
 
   if (method === 'GET' && section === 'me') {
-    const banner = await getSetting(env, 'banner', '');
-    if (!me) return { user: null, unreadNotifications: 0, unreadMessages: 0, banner, warnings: [], openReports: 0, openPending: 0 };
-    const row = await one(env, `SELECT
-      (SELECT COUNT(*) FROM notifications n JOIN topics t ON t.id = n.topic_id WHERE n.user_id = ? AND n.is_read = 0 AND t.deleted = 0) AS n,
-      (SELECT COUNT(*) FROM messages WHERE to_id = ? AND is_read = 0) AS m`, me.id, me.id);
-    return {
-      user: publicUser(me), unreadNotifications: row.n, unreadMessages: row.m, banner,
-      warnings: await all(env, 'SELECT id, reason, created_at AS createdAt FROM warnings WHERE user_id = ? AND seen = 0 ORDER BY id LIMIT 10', me.id),
-      openReports: isStaff(me) ? await openReportCount(env, me) : 0,
-      openPending: isStaff(me) ? await pendingCount(env, me) : 0,
-    };
+    if (!me) return { user: null, unreadNotifications: 0, unreadMessages: 0, banner: await getSetting(env, 'banner', ''), warnings: [], openReports: 0, openPending: 0 };
+    // כל השאילתות יוצאות יחד ולא אחת אחרי השנייה
+    const [banner, row, warnings, openReports, openPending] = await Promise.all([
+      getSetting(env, 'banner', ''),
+      one(env, `SELECT
+        (SELECT COUNT(*) FROM notifications n JOIN topics t ON t.id = n.topic_id WHERE n.user_id = ? AND n.is_read = 0 AND t.deleted = 0) AS n,
+        (SELECT COUNT(*) FROM messages WHERE to_id = ? AND is_read = 0) AS m`, me.id, me.id),
+      all(env, 'SELECT id, reason, created_at AS createdAt FROM warnings WHERE user_id = ? AND seen = 0 ORDER BY id LIMIT 10', me.id),
+      isStaff(me) ? openReportCount(env, me) : 0,
+      isStaff(me) ? pendingCount(env, me) : 0,
+    ]);
+    return { user: publicUser(me), unreadNotifications: row.n, unreadMessages: row.m, banner, warnings, openReports, openPending };
   }
 
   if (method === 'POST' && section === 'images') {
@@ -910,11 +920,11 @@ async function route(env, request, url) {
   }
 
   if (method === 'GET' && section === 'site') {
-    return {
-      rules: await getSetting(env, 'rules', DEFAULT_RULES),
-      agreed: !!(await one(env, 'SELECT 1 AS x FROM agreed_ips WHERE ip_hash = ?', await ipHash(env, ip))),
-      googleClientId: env.GOOGLE_CLIENT_ID || null,
-    };
+    const [rules, agreed] = await Promise.all([
+      getSetting(env, 'rules', DEFAULT_RULES),
+      ipHash(env, ip).then((hash) => one(env, 'SELECT 1 AS x FROM agreed_ips WHERE ip_hash = ?', hash)),
+    ]);
+    return { rules, agreed: !!agreed, googleClientId: env.GOOGLE_CLIENT_ID || null };
   }
   if (method === 'POST' && section === 'agree') {
     await run(env, 'INSERT OR IGNORE INTO agreed_ips (ip_hash, created_at) VALUES (?, ?)', await ipHash(env, ip), Date.now());
