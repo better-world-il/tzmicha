@@ -564,7 +564,7 @@ const loadAvatars = () => api('avatars').then((data) => { avatarImages = data.av
 
 // תמונת הפרופיל שלי. נפתחת אחרי יותר מ-5 לייקים מאחרים
 function avatarSettings(likes) {
-  if (likes <= 5) return h('p', { class: 'hint' }, `תמונת פרופיל נפתחת אחרי 6 לייקים מאחרים. כרגע יש לכם ${likes}.`);
+  if (!state.user.isAdmin && likes <= 5) return h('p', { class: 'hint' }, `תמונת פרופיל נפתחת אחרי 6 לייקים מאחרים. כרגע יש לכם ${likes}.`);
   const save = async (name) => {
     const { pending } = await api('avatars', { method: 'POST', body: { name } });
     if (pending) toast('התמונה נשלחה לבדיקה ותוצג אחרי אישור מנהל');
