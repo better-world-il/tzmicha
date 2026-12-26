@@ -10,6 +10,9 @@ const state = { user: null, notifications: 0, messages: 0, banner: '', warnings:
 const isStaff = () => !!state.user && !!(state.user.isAdmin || state.user.isMod);
 let renderId = 0;
 let chatTimer = null;
+let viewersTimer = 0;
+// שם משתמש -> קובץ תמונת הפרופיל שלו
+let avatarImages = {};
 
 /* ---------- עזרים ---------- */
 
@@ -80,7 +83,9 @@ function icon(name) {
 const COLORS = ['#3f51b5', '#009688', '#00acc1', '#e91e63', '#673ab7', '#f4511e', '#7c8b1a', '#8d6e63'];
 function avatar(name, small) {
   const sum = [...name].reduce((n, ch) => n + ch.codePointAt(0), 0);
-  return h('span', { class: `avatar${small ? ' small' : ''}`, style: `background:${COLORS[sum % COLORS.length]}`, 'aria-hidden': 'true' }, [...name][0].toUpperCase());
+  const image = Object.hasOwn(avatarImages, name) && avatarImages[name];
+  return h('span', { class: `avatar${small ? ' small' : ''}`, style: `background:${COLORS[sum % COLORS.length]}`, 'aria-hidden': 'true' },
+    image ? h('img', { src: `${API}/api/img/${image}`, alt: '' }) : [...name][0].toUpperCase());
 }
 
 const userLink = (name) => h('a', { href: `#/user/${encodeURIComponent(name)}` }, name);
@@ -379,6 +384,23 @@ async function topicView(id) {
     onclick: (e) => { if (confirm(question)) act(e.currentTarget, async () => { await api(path, { method: 'DELETE' }); after(); }); },
   }, 'מחיקה');
 
+  // מי צופה בנושא כעת. מתעדכן כל 20 שניות, ורק כשהחלון פתוח לפניכם
+  const viewers = h('div', { class: 'viewers', hidden: true });
+  const showViewers = async () => {
+    const list = (await api(`topics/${id}/viewers`).catch(() => null))?.viewers;
+    if (!list) return;
+    viewers.hidden = !list.length;
+    viewers.replaceChildren(h('span', { class: 'hint' }, 'צופים בנושא זה כעת'), ...list.map((name) =>
+      h('a', { href: `#/user/${encodeURIComponent(name)}`, title: name, 'aria-label': name }, avatar(name, true))));
+  };
+  clearInterval(viewersTimer);
+  showViewers();
+  const timer = setInterval(() => {
+    if (!viewers.isConnected) return clearInterval(timer);
+    if (!document.hidden) showViewers();
+  }, 20000);
+  viewersTimer = timer;
+
   const replyBox = h('textarea', { name: 'body', maxlength: 4000, required: true, placeholder: 'כתוב תגובה. אפשר לתייג עם @שם', 'aria-label': 'תגובה' });
   replyBox.value = localStorage.getItem(`reply:${id}`) || '';
   replyBox.addEventListener('input', () => localStorage.setItem(`reply:${id}`, replyBox.value));
@@ -420,6 +442,7 @@ async function topicView(id) {
       isStaff() ? flag('lock', !topic.locked, topic.locked ? 'פתיחה לתגובות' : 'נעילה') : null,
       h('span', { class: 'spacer' }),
       canReply ? h('button', { type: 'button', class: 'btn primary', onclick: () => openReply() }, 'תגובה') : h('span', { class: 'hint' }, 'הנושא נעול לתגובות')),
+    viewers,
     idea ? h('div', { class: 'box' }, 'פותח לפי הרעיון: ', h('a', { href: topicHref(idea.id, idea.title) }, idea.title)) : null,
     developments.length ? h('div', { class: 'box done' }, h('b', null, 'הרעיון הזה פותח!'), developments.map((d) =>
       h('div', null, h('a', { href: topicHref(d.id, d.title) }, d.title), ' · מאת ', userLink(d.author)))) : null,
@@ -537,6 +560,30 @@ async function usersView() {
     list];
 }
 
+const loadAvatars = () => api('avatars').then((data) => { avatarImages = data.avatars || {}; }).catch(() => {});
+
+// תמונת הפרופיל שלי. נפתחת אחרי יותר מ-5 לייקים מאחרים
+function avatarSettings(likes) {
+  if (likes <= 5) return h('p', { class: 'hint' }, `תמונת פרופיל נפתחת אחרי 6 לייקים מאחרים. כרגע יש לכם ${likes}.`);
+  const save = async (name) => {
+    const { pending } = await api('avatars', { method: 'POST', body: { name } });
+    if (pending) toast('התמונה נשלחה לבדיקה ותוצג אחרי אישור מנהל');
+    await loadAvatars();
+    drawSidebars();
+    await render();
+  };
+  const picker = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: () => {
+    const file = picker.files[0];
+    if (file) act(choose, async () => {
+      const { url } = await api('images', { method: 'POST', body: await shrinkImage(file) });
+      await save(url.split('/').pop());
+    });
+  } });
+  const choose = h('button', { type: 'button', class: 'btn', onclick: () => picker.click() }, 'בחירת תמונת פרופיל');
+  return h('div', { class: 'actions' }, picker, choose,
+    h('button', { type: 'button', class: 'btn link', onclick: (e) => act(e.currentTarget, () => save('')) }, 'הסרת התמונה'));
+}
+
 async function userView(name, params) {
   const page = Number(params.get('page')) || 0;
   const [{ user }, data] = await Promise.all([
@@ -552,6 +599,7 @@ async function userView(name, params) {
       h('div', { class: 'actions' },
         other ? h('a', { class: 'btn primary', href: `#/chat/${encodeURIComponent(user.username)}` }, 'שליחת הודעה') : null,
         other && isStaff() ? h('button', { type: 'button', class: 'btn', onclick: () => manageUser(user) }, 'פעולות ניהול') : null))),
+    state.user && !other ? avatarSettings(user.likes || 0) : null,
     state.user && !other ? googleSettings() : null,
     h('h2', null, 'נושאים'),
     data.topics.length ? data.topics.map(topicRow) : h('div', { class: 'empty' }, 'עדיין אין נושאים'),
@@ -766,6 +814,7 @@ async function rulesView() {
 async function render() {
   const current = ++renderId;
   clearInterval(chatTimer);
+  clearInterval(viewersTimer);
   $('popup').hidden = true;
   document.title = CONFIG.name;
   drawSidebars();
@@ -871,6 +920,7 @@ async function connect() {
   let rules = [];
   status.textContent = 'טוען...';
   const images = imagesReady();
+  const avatars = API ? loadAvatars() : null;
   try {
     if (API) {
       site = await loadSite();
@@ -887,6 +937,7 @@ async function connect() {
   }
   // האתר לא נחשף לפני שהתמונות שלו נטענו
   await images;
+  await avatars;
   render();
   const remember = () => api('agree', { method: 'POST' }).catch(() => {});
   if (known || site.agreed || state.user) {
