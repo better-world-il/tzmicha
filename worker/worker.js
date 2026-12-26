@@ -820,7 +820,7 @@ async function setAvatar(env, me, name) {
     await run(env, 'UPDATE users SET avatar = NULL WHERE id = ?', me.id);
     return { ok: true };
   }
-  if ((await likesFromOthers(env, me.id)) <= AVATAR_LIKES) fail(403, 'תמונת פרופיל אפשרית אחרי יותר מ-5 לייקים');
+  if (!me.is_admin && (await likesFromOthers(env, me.id)) <= AVATAR_LIKES) fail(403, 'תמונת פרופיל אפשרית אחרי יותר מ-5 לייקים');
   const image = await one(env, 'SELECT held FROM uploads WHERE name = ? AND user_id = ?', name, me.id);
   if (!image) fail(404, 'התמונה לא נמצאה');
   await run(env, 'UPDATE users SET avatar = ? WHERE id = ?', name, me.id);
