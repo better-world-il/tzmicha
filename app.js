@@ -752,6 +752,8 @@ async function render() {
     return;
   }
   const [rawPath, query] = location.hash.slice(2).split('?');
+  // דף הבית בלי הסיומת #/ideas, כדי שהכתובת תהיה נקייה
+  if (rawPath === 'ideas' && !query) history.replaceState(null, '', location.pathname + location.search);
   const params = new URLSearchParams(query);
   try {
     const [page = 'ideas', arg = ''] = rawPath.split('/').map(decodeURIComponent);
