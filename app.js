@@ -436,7 +436,24 @@ async function topicView(id) {
       h('button', { type: 'button', class: 'btn', onclick: () => { composer.hidden = true; } }, 'סגירה')));
   }
 
-  return [
+  const replyLike = (reply) => {
+    const button = h('button', { type: 'button', onclick: (e) => {
+      if (!requireLogin()) return;
+      act(e.currentTarget, async () => {
+        Object.assign(reply, await api(`replies/${reply.id}/like`, { method: 'POST' }));
+        draw();
+      });
+    } });
+    const draw = () => {
+      button.className = `btn link like-small${reply.liked ? ' liked' : ''}`;
+      button.setAttribute('aria-pressed', String(!!reply.liked));
+      button.textContent = `${reply.liked ? '♥' : '♡'} ${reply.likes || 0}`;
+    };
+    draw();
+    return button;
+  };
+
+  const parts = [
     h('h1', null, topic.pinned ? h('span', { class: 'tag pinned' }, 'נעוץ') : null, topic.locked ? h('span', { class: 'tag t4' }, 'נעול') : null,
       tagBadge(topic.tag), developments.length ? h('span', { class: 'tag done' }, 'פותח') : null, topic.title),
     h('div', { class: 'toolbar' },
@@ -444,11 +461,10 @@ async function topicView(id) {
       isStaff() ? flag('lock', !topic.locked, topic.locked ? 'פתיחה לתגובות' : 'נעילה') : null,
       h('span', { class: 'spacer' }),
       canReply ? h('button', { type: 'button', class: 'btn primary', onclick: () => openReply() }, 'תגובה') : h('span', { class: 'hint' }, 'הנושא נעול לתגובות')),
-    viewers,
     idea ? h('div', { class: 'box' }, 'פותח לפי הרעיון: ', h('a', { href: topicHref(idea.id, idea.title) }, idea.title)) : null,
     developments.length ? h('div', { class: 'box done' }, h('b', null, 'הרעיון הזה פותח!'), developments.map((d) =>
       h('div', null, h('a', { href: topicHref(d.id, d.title) }, d.title), ' · מאת ', userLink(d.author)))) : null,
-    h('article', { class: 'post' }, avatar(topic.author), h('div', { class: 'content' },
+    h('article', { class: 'post', 'data-time': topic.createdAt }, avatar(topic.author), h('div', { class: 'content' },
       h('div', { class: 'meta' }, userLink(topic.author), h('span', null, ago(topic.createdAt)), h('span', null, `${topic.views} צפיות`),
         topic.updatedAt > topic.createdAt ? h('span', null, 'נערך') : null),
       richText(topic.body),
@@ -460,14 +476,52 @@ async function topicView(id) {
         report('topic', topic.id, topic.author),
         mine(topic.author) ? remove(`topics/${topic.id}`, 'למחוק את הנושא?', () => { navigate(topic.type === 'dev' ? '#/dev' : '#/ideas'); }) : null))),
     h('h2', null, `תגובות (${replies.length})`),
-    replies.map((r) => h('article', { class: 'post' }, avatar(r.author), h('div', { class: 'content' },
+    replies.map((r) => h('article', { class: 'post', 'data-time': r.createdAt }, avatar(r.author), h('div', { class: 'content' },
       h('div', { class: 'meta' }, userLink(r.author), h('span', null, ago(r.createdAt)),
         mine(r.author) ? remove(`replies/${r.id}`, 'למחוק את התגובה?', render) : null,
         report('reply', r.id, r.author)),
       richText(r.body),
-      h('div', { class: 'actions' }, replyArrow(r.author))))),
+      h('div', { class: 'actions' }, replyArrow(r.author), replyLike(r))))),
     composer,
   ];
+  return [h('div', { class: 'topic-layout' }, h('div', { class: 'topic-posts' }, parts.flat().filter(Boolean)), timeline(viewers))];
+}
+
+// סרגל ההתקדמות בצד השיחה: באיזה פוסט אתם, ולחיצה או גרירה קופצות למקום אחר
+function timeline(viewers) {
+  const posts = () => [...document.querySelectorAll('.topic-posts > article.post')];
+  const date = (time) => new Date(Number(time)).toLocaleString('he-IL', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const jump = (index) => { const list = posts(); if (list.length) list[Math.max(0, Math.min(list.length - 1, index))].scrollIntoView({ block: 'start' }); };
+  const count = h('b');
+  const when = h('small');
+  const marker = h('div', { class: 'tl-marker' }, count, when);
+  const track = h('div', { class: 'tl-track' }, marker);
+  const first = h('button', { type: 'button', class: 'btn link', onclick: () => jump(0) });
+  const last = h('button', { type: 'button', class: 'btn link', onclick: () => jump(Infinity) });
+  const box = h('aside', { class: 'timeline', 'aria-label': 'התקדמות בשיחה' }, h('div', { class: 'tl-nav' }, first, track, last), viewers);
+
+  const update = () => {
+    if (!box.isConnected) return removeEventListener('scroll', update);
+    const list = posts();
+    if (!list.length) return;
+    let index = list.findLastIndex((p) => p.getBoundingClientRect().top <= innerHeight / 3);
+    if (innerHeight + scrollY >= document.documentElement.scrollHeight - 4 && scrollY > 0) index = list.length - 1;
+    index = Math.max(0, index);
+    count.textContent = `פוסט ${index + 1} מתוך ${list.length}`;
+    when.textContent = date(list[index].dataset.time);
+    first.textContent = `▲ ${ago(Number(list[0].dataset.time))}`;
+    last.textContent = `▼ ${ago(Number(list[list.length - 1].dataset.time))}`;
+    marker.style.top = `${list.length > 1 ? (index / (list.length - 1)) * (track.clientHeight - marker.offsetHeight) : 0}px`;
+  };
+  const drag = (e) => {
+    const rect = track.getBoundingClientRect();
+    jump(Math.round(((e.clientY - rect.top) / rect.height) * (posts().length - 1)));
+  };
+  track.addEventListener('pointerdown', (e) => { track.setPointerCapture(e.pointerId); drag(e); });
+  track.addEventListener('pointermove', (e) => { if (track.hasPointerCapture(e.pointerId)) drag(e); });
+  addEventListener('scroll', update, { passive: true });
+  setTimeout(update);
+  return box;
 }
 
 /* ---------- כתיבה ועריכה ---------- */
