@@ -25,6 +25,8 @@ const SCHEMA = [
     body TEXT NOT NULL, is_read INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS messages_to ON messages (to_id, is_read)`,
   `CREATE INDEX IF NOT EXISTS messages_from ON messages (from_id, to_id)`,
+  // מי צופה עכשיו בכל נושא
+  `CREATE TABLE IF NOT EXISTS viewers (topic_id INTEGER NOT NULL, user_id INTEGER NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id))`,
   `CREATE TABLE IF NOT EXISTS rate (k TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS rate_k ON rate (k, created_at)`,
   `CREATE TABLE IF NOT EXISTS phone_codes (phone_hash TEXT PRIMARY KEY, code TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
@@ -48,7 +50,7 @@ const SCHEMA = [
 ];
 
 // עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 8;
 const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
@@ -59,6 +61,7 @@ const MIGRATIONS = [
   'ALTER TABLE topics ADD COLUMN deleted_by INTEGER',
   'ALTER TABLE uploads ADD COLUMN held INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN google_sub TEXT',
+  'ALTER TABLE users ADD COLUMN avatar TEXT',
 ];
 
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
@@ -283,6 +286,19 @@ async function listTopics(env, params, me) {
 
 async function findTopic(env, id) {
   return (await one(env, 'SELECT * FROM topics WHERE id = ? AND deleted = 0', id)) || fail(404, 'הנושא לא נמצא');
+}
+
+// צופה נחשב "כעת" אם הדף שלו דיווח בדקה האחרונה. רק משתמשים מחוברים נספרים
+async function topicViewers(env, id, me) {
+  const now = Date.now();
+  const results = await env.DB.batch([
+    ...(me ? [q(env, `INSERT OR REPLACE INTO viewers (topic_id, user_id, seen_at)
+      SELECT id, ?, ? FROM topics WHERE id = ? AND deleted = 0`, me.id, now, id),
+    q(env, 'DELETE FROM viewers WHERE topic_id = ? AND seen_at < ?', id, now - 60000)] : []),
+    q(env, `SELECT u.username FROM viewers v JOIN users u ON u.id = v.user_id
+      WHERE v.topic_id = ? AND v.seen_at >= ? ORDER BY u.username LIMIT 30`, id, now - 60000),
+  ]);
+  return { viewers: results[results.length - 1].results.map((r) => r.username) };
 }
 
 async function getTopic(env, id, me, countView) {
@@ -787,6 +803,30 @@ async function uploadImage(env, request, me, origin) {
   return { url: `${origin}/api/img/${name}`, ...waiting };
 }
 
+// תמונת פרופיל מותרת למי שקיבל יותר מ-5 לייקים מאחרים
+const AVATAR_LIKES = 5;
+const likesFromOthers = async (env, userId) => (await one(env, `SELECT COUNT(*) AS n FROM likes l JOIN topics t ON t.id = l.topic_id
+  WHERE t.user_id = ? AND t.deleted = 0 AND l.user_id != t.user_id`, userId)).n;
+
+// תמונה שממתינה לאישור מנהל או נמחקה לא מופיעה ברשימה
+async function listAvatars(env) {
+  const rows = await all(env, `SELECT u.username, u.avatar FROM users u
+    JOIN uploads p ON p.name = u.avatar AND p.user_id = u.id AND p.held = 0`);
+  return { avatars: Object.fromEntries(rows.map((r) => [r.username, r.avatar])) };
+}
+
+async function setAvatar(env, me, name) {
+  if (!name) {
+    await run(env, 'UPDATE users SET avatar = NULL WHERE id = ?', me.id);
+    return { ok: true };
+  }
+  if ((await likesFromOthers(env, me.id)) <= AVATAR_LIKES) fail(403, 'תמונת פרופיל אפשרית אחרי יותר מ-5 לייקים');
+  const image = await one(env, 'SELECT held FROM uploads WHERE name = ? AND user_id = ?', name, me.id);
+  if (!image) fail(404, 'התמונה לא נמצאה');
+  await run(env, 'UPDATE users SET avatar = ? WHERE id = ?', name, me.id);
+  return { ok: true, pending: !!image.held };
+}
+
 async function serveImage(env, name) {
   const image = IMAGE_NAME.test(name) && await one(env, 'SELECT data FROM uploads WHERE name = ? AND held = 0', name);
   if (!image) fail(404, 'התמונה לא נמצאה');
@@ -910,6 +950,11 @@ async function route(env, request, url) {
     return { user: publicUser(me), unreadNotifications: row.n, unreadMessages: row.m, banner, warnings, openReports, openPending };
   }
 
+  if (section === 'avatars') {
+    if (method === 'GET') return listAvatars(env);
+    if (method === 'POST') { needUser(); return setAvatar(env, me, String((await readBody()).name || '')); }
+  }
+
   if (method === 'POST' && section === 'images') {
     needUser();
     return uploadImage(env, request, me, url.origin);
@@ -966,6 +1011,7 @@ async function route(env, request, url) {
       if (method === 'GET') return listTopics(env, url.searchParams, me);
       if (method === 'POST') { needUser(); return createTopic(env, await readBody(), me); }
     }
+    if (method === 'GET' && sub === 'viewers') return topicViewers(env, id, me);
     if (method === 'GET' && !sub) return getTopic(env, id, me, url.searchParams.get('view') === '1');
     needUser();
     if (method === 'POST' && sub === 'like') return toggleLike(env, id, me);
@@ -1018,7 +1064,8 @@ async function route(env, request, url) {
     }
     if (method === 'GET') {
       const u = await findUser(env, arg);
-      return { user: { username: u.username, createdAt: u.created_at, isAdmin: !!u.is_admin, isMod: !!u.is_mod, blocked: isBlocked(u) } };
+      return { user: { username: u.username, createdAt: u.created_at, isAdmin: !!u.is_admin, isMod: !!u.is_mod, blocked: isBlocked(u),
+        likes: await likesFromOthers(env, u.id) } };
     }
     if (method === 'POST' && sub === 'warn') {
       needStaff();
