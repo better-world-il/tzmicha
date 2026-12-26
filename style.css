@@ -61,6 +61,41 @@ button.stat:hover { background: var(--blue-soft); }
 .viewers { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .viewers[hidden] { display: none; }
 .avatar img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
+.cover { height: 200px; border-radius: 10px; background: #d9ebfb url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%27240%27%20height%3D%27200%27%20fill%3D%27none%27%20stroke%3D%27%231565d8%27%20stroke-width%3D%273%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%20opacity%3D%27.35%27%3E%3Cpath%20d%3D%27M18%2062l26-22%2026%2022M26%2058v30h36V58M40%2088V72h9v16%27%2F%3E%3Ccircle%20cx%3D%27150%27%20cy%3D%2744%27%20r%3D%2717%27%2F%3E%3Cpath%20d%3D%27M143%2066h14M146%2074h8M150%2014v-6M176%2024l5-5M124%2024l-5-5%27%2F%3E%3Cpath%20d%3D%27M36%20130l-18%2018%2018%2018M70%20130l18%2018-18%2018M60%20124l-12%2048%27%2F%3E%3Crect%20x%3D%27130%27%20y%3D%27118%27%20width%3D%2776%27%20height%3D%2750%27%20rx%3D%276%27%2F%3E%3Cpath%20d%3D%27M168%20168v14M148%20182h40M142%20134h30M142%20146h48%27%2F%3E%3Ccircle%20cx%3D%27214%27%20cy%3D%2786%27%20r%3D%274%27%20stroke%3D%27%23f59e42%27%2F%3E%3Ccircle%20cx%3D%27104%27%20cy%3D%27104%27%20r%3D%276%27%20stroke%3D%27%23f59e42%27%2F%3E%3C%2Fsvg%3E") repeat-x center; }
+.cover[style] { background-size: cover; }
+.profile-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px; border-bottom: 1px solid var(--line); padding: 0 16px 16px; }
+.profile-head > .avatar { width: 112px; height: 112px; font-size: 52px; border: 4px solid #fff; margin-top: -52px; }
+.avatar-edit { border: 0; background: none; padding: 0; position: relative; height: 60px; }
+.avatar-edit .avatar { width: 112px; height: 112px; font-size: 52px; border: 4px solid #fff; margin-top: -52px; }
+.edit-mark { position: absolute; bottom: 0; left: 4px; width: 30px; height: 30px; border-radius: 50%; background: #fff; border: 1px solid var(--line); line-height: 28px; }
+.picture-dialog { border: 1px solid var(--line); border-radius: 10px; padding: 18px; width: min(380px, 92vw); }
+.picture-dialog::backdrop { background: rgba(0, 0, 0, .45); }
+.picture-dialog h2 { margin-top: 0; }
+.picture-dialog .actions { margin-top: 12px; }
+.swatches { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+.swatches button { width: 28px; height: 28px; border-radius: 50%; border: 2px solid #fff; }
+.swatches button[aria-pressed=true] { box-shadow: 0 0 0 2px var(--text); }
+.profile-head .who { flex: 1; min-width: 160px; }
+.profile-head h1 { margin: 8px 0 0; }
+.profile-head .actions { padding-top: 12px; }
+.profile-body { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 20px; margin-top: 16px; }
+.profile-tabs { display: flex; flex-direction: column; gap: 4px; align-self: start; }
+.profile-tabs a { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 6px; color: var(--muted); font-weight: 600; }
+.profile-tabs a:hover { background: #eceef0; text-decoration: none; }
+.profile-tabs a.active { background: #e4e6e9; color: var(--text); }
+.profile-content h2 { margin-top: 0; }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+.fact { background: var(--side); border-radius: 8px; padding: 14px 8px; text-align: center; color: var(--muted); font-size: 13px; }
+.fact b { display: block; font-size: 24px; font-weight: 500; color: var(--text); margin-top: 4px; }
+.about p { white-space: pre-wrap; margin: 6px 0 0; }
+.stack-box textarea { width: 100%; margin: 8px 0; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+.people { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 16px; }
+.person { display: flex; align-items: center; gap: 10px; color: var(--text); overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+  .cover { height: 120px; }
+  .profile-body { grid-template-columns: minmax(0, 1fr); }
+  .profile-tabs { flex-direction: row; flex-wrap: wrap; }
+}
 .avatar.small { width: 26px; height: 26px; font-size: 13px; }
 
 .tag { display: inline-block; font-size: 12px; font-weight: 700; border: 1px solid currentColor; border-radius: 6px; padding: 0 7px; vertical-align: middle; margin-left: 6px; }

@@ -13,6 +13,8 @@ let chatTimer = null;
 let viewersTimer = 0;
 // שם משתמש -> קובץ תמונת הפרופיל שלו
 let avatarImages = {};
+let avatarColors = {};
+const AVATAR_COLORS = ['#f44336', '#e91e63', '#9c27b0', '#673ab7', '#3f51b5', '#2196f3', '#009688', '#1b5e20', '#33691e', '#827717', '#e65100', '#ff5722', '#795548', '#607d8b', '#00bcd4', '#ffc107', '#8bc34a', '#9e9e9e', '#ad1457', '#004d40'];
 
 /* ---------- עזרים ---------- */
 
@@ -84,7 +86,7 @@ const COLORS = ['#3f51b5', '#009688', '#00acc1', '#e91e63', '#673ab7', '#f4511e'
 function avatar(name, small) {
   const sum = [...name].reduce((n, ch) => n + ch.codePointAt(0), 0);
   const image = Object.hasOwn(avatarImages, name) && avatarImages[name];
-  return h('span', { class: `avatar${small ? ' small' : ''}`, style: `background:${COLORS[sum % COLORS.length]}`, 'aria-hidden': 'true' },
+  return h('span', { class: `avatar${small ? ' small' : ''}`, style: `background:${(Object.hasOwn(avatarColors, name) && avatarColors[name]) || COLORS[sum % COLORS.length]}`, 'aria-hidden': 'true' },
     image ? h('img', { src: `${API}/api/img/${image}`, alt: '' }) : [...name][0].toUpperCase());
 }
 
@@ -560,52 +562,121 @@ async function usersView() {
     list];
 }
 
-const loadAvatars = () => api('avatars').then((data) => { avatarImages = data.avatars || {}; }).catch(() => {});
+const loadAvatars = () => api('avatars').then((data) => { avatarImages = data.avatars || {}; avatarColors = data.colors || {}; }).catch(() => {});
 
-// תמונת הפרופיל שלי. נפתחת אחרי יותר מ-5 לייקים מאחרים
-function avatarSettings(likes) {
-  if (!state.user.isAdmin && likes <= 5) return h('p', { class: 'hint' }, `תמונת פרופיל נפתחת אחרי 6 לייקים מאחרים. כרגע יש לכם ${likes}.`);
-  const save = async (name) => {
-    const { pending } = await api('avatars', { method: 'POST', body: { name } });
+// תמונת פרופיל ותמונת נושא שלי. נפתחות אחרי יותר מ-5 לייקים מאחרים, ולמנהל תמיד
+function pictureSettings(likes, inDialog, done = () => {}) {
+  const allowed = state.user.isAdmin || likes > 5;
+  const save = async (path, body) => {
+    const { pending } = await api(path, { method: 'POST', body });
     if (pending) toast('התמונה נשלחה לבדיקה ותוצג אחרי אישור מנהל');
     await loadAvatars();
     drawSidebars();
+    done();
     await render();
   };
-  const picker = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: () => {
-    const file = picker.files[0];
-    if (file) act(choose, async () => {
-      const { url } = await api('images', { method: 'POST', body: await shrinkImage(file) });
-      await save(url.split('/').pop());
-    });
-  } });
-  const choose = h('button', { type: 'button', class: 'btn', onclick: () => picker.click() }, 'בחירת תמונת פרופיל');
-  return h('div', { class: 'actions' }, picker, choose,
-    h('button', { type: 'button', class: 'btn link', onclick: (e) => act(e.currentTarget, () => save('')) }, 'הסרת התמונה'));
+  const pick = (label, path, key) => {
+    const picker = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: () => {
+      const file = picker.files[0];
+      if (file) act(choose, async () => {
+        const { url } = await api('images', { method: 'POST', body: await shrinkImage(file) });
+        await save(path, { [key]: url.split('/').pop() });
+      });
+    } });
+    const choose = h('button', { type: 'button', class: 'btn', onclick: () => picker.click() }, label);
+    return [picker, choose, h('button', { type: 'button', class: 'btn link', onclick: (e) => act(e.currentTarget, () => save(path, { [key]: '' })) }, 'הסרה')];
+  };
+  const locked = allowed ? null : h('p', { class: 'hint' }, `העלאת תמונה נפתחת אחרי 6 לייקים מאחרים. כרגע יש לכם ${likes}.`);
+  if (!inDialog) return locked || h('div', { class: 'actions' }, pick('החלפת תמונת נושא', 'profile', 'cover'));
+  return [
+    h('div', { class: 'swatches' }, AVATAR_COLORS.map((color, i) => h('button', { type: 'button', style: `background:${color}`, 'aria-label': `צבע ${i + 1}`,
+      'aria-pressed': String(avatarColors[state.user.username] === color), onclick: (e) => act(e.currentTarget, () => save('profile', { color })) }))),
+    locked || h('div', { class: 'actions' }, pick('העלאת קובץ / החלפת תמונה', 'avatars', 'name'))];
 }
 
-async function userView(name, params) {
+function pictureDialog(likes) {
+  const dialog = h('dialog', { class: 'picture-dialog', onclose: () => dialog.remove() });
+  const close = () => dialog.close();
+  dialog.append(h('h2', null, 'תמונת הפרופיל שלי'), h('p', { class: 'hint' }, 'צבע רקע לאות (מוצג כשאין תמונה):'),
+    ...[pictureSettings(likes, true, close)].flat(), h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn', onclick: close }, 'סגירה')));
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function aboutSettings(user) {
+  const area = h('textarea', { maxlength: 500, rows: 3, placeholder: 'כמה מילים עליכם. בלי פרטים אישיים', 'aria-label': 'אודות' });
+  area.value = user.about;
+  return h('div', { class: 'box stack-box' }, h('b', null, 'הפרופיל שלי'), area,
+    h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn primary', onclick: (e) => act(e.currentTarget, async () => {
+      await api('profile', { method: 'POST', body: { about: area.value } });
+      await render();
+    }) }, 'שמירה')),
+    pictureSettings(user.likes || 0));
+}
+
+const userCards = (names, empty) => (names.length
+  ? h('div', { class: 'people' }, names.map((n) => h('a', { class: 'person', href: `#/user/${encodeURIComponent(n)}` }, avatar(n), h('b', null, n))))
+  : h('div', { class: 'empty' }, empty));
+
+async function userView(name, params, tab = '') {
+  const base = `user/${encodeURIComponent(name)}`;
   const page = Number(params.get('page')) || 0;
-  const [{ user }, data] = await Promise.all([
-    api(`users/${encodeURIComponent(name)}`),
-    api(`topics?user=${encodeURIComponent(name)}&sort=new&page=${page}`),
-  ]);
-  const other = state.user && state.user.username !== user.username;
-  const go = (n) => { navigate(hashFor(`user/${encodeURIComponent(name)}`, { page: n || '' })); };
-  return [
-    h('div', { class: 'post' }, avatar(user.username), h('div', { class: 'content' },
-      h('h1', null, user.username),
-      h('div', { class: 'hint' }, `${user.isAdmin ? 'מנהל · ' : user.isMod ? 'מנחה · ' : ''}הצטרף ${ago(user.createdAt)}${user.blocked ? ' · חסום' : ''}`),
+  const seen = `seen-user:${name}`;
+  const { user } = await api(`users/${encodeURIComponent(name)}${sessionStorage.getItem(seen) ? '' : '?view=1'}`);
+  sessionStorage.setItem(seen, '1');
+  const own = !!state.user && state.user.username === user.username;
+  const go = (n) => { navigate(hashFor(`${base}/topics`, { page: n || '' })); };
+
+  let content;
+  if (tab === 'posts') {
+    const { posts } = await api(`users/${encodeURIComponent(name)}/posts`);
+    content = [h('h2', null, 'פוסטים'), posts.length ? posts.map((p) => h('div', { class: 'box' },
+      h('a', { href: topicHref(p.topicId, p.title) }, h('b', null, p.title)), h('div', { class: 'hint' }, ago(p.createdAt)), richText(p.body)))
+      : h('div', { class: 'empty' }, 'עדיין אין תגובות')];
+  } else if (tab === 'topics') {
+    const data = await api(`topics?user=${encodeURIComponent(name)}&sort=new&page=${page}`);
+    content = [h('h2', null, 'נושאים'), data.topics.length ? data.topics.map(topicRow) : h('div', { class: 'empty' }, 'עדיין אין נושאים'),
       h('div', { class: 'actions' },
-        other ? h('a', { class: 'btn primary', href: `#/chat/${encodeURIComponent(user.username)}` }, 'שליחת הודעה') : null,
-        other && isStaff() ? h('button', { type: 'button', class: 'btn', onclick: () => manageUser(user) }, 'פעולות ניהול') : null))),
-    state.user && !other ? avatarSettings(user.likes || 0) : null,
-    state.user && !other ? googleSettings() : null,
-    h('h2', null, 'נושאים'),
-    data.topics.length ? data.topics.map(topicRow) : h('div', { class: 'empty' }, 'עדיין אין נושאים'),
-    h('div', { class: 'actions' },
-      page > 0 ? h('button', { type: 'button', class: 'btn', onclick: () => go(page - 1) }, 'לעמוד הקודם') : null,
-      data.more ? h('button', { type: 'button', class: 'btn', onclick: () => go(page + 1) }, 'לעמוד הבא') : null),
+        page > 0 ? h('button', { type: 'button', class: 'btn', onclick: () => go(page - 1) }, 'לעמוד הקודם') : null,
+        data.more ? h('button', { type: 'button', class: 'btn', onclick: () => go(page + 1) }, 'לעמוד הבא') : null)];
+  } else if (tab === 'followers' || tab === 'following') {
+    const { users } = await api(`users/${encodeURIComponent(name)}/${tab}`);
+    content = [h('h2', null, tab === 'followers' ? `עוקבים אחרי ${user.username}` : `${user.username} עוקב אחרי`), userCards(users, 'עדיין אין כאן אף אחד')];
+  } else {
+    const card = (label, value) => h('div', { class: 'fact' }, h('span', null, label), h('b', null, value));
+    content = [
+      h('div', { class: 'facts' },
+        card('מוניטין (לייקים)', short(user.likes)),
+        card('צפיות בפרופיל', short(user.views)),
+        card('תאריך הצטרפות', new Date(user.createdAt).toLocaleDateString('he-IL')),
+        card('נראה לאחרונה', user.lastSeen ? ago(user.lastSeen) : 'לא ידוע')),
+      user.about ? h('div', { class: 'box about' }, h('b', null, 'אודות'), h('p', null, user.about)) : null,
+      own ? aboutSettings(user) : null,
+      own ? googleSettings() : null];
+  }
+
+  const side = (key, label, count) => h('a', { href: `#/${base}${key ? `/${key}` : ''}`, class: (tab || '') === key ? 'active' : null },
+    h('span', null, label), count === undefined ? null : h('small', null, short(count)));
+  return [
+    h('div', { class: 'cover', style: user.cover ? `background-image:url('${API}/api/img/${user.cover}')` : null }),
+    h('div', { class: 'profile-head' },
+      own ? h('button', { type: 'button', class: 'avatar-edit', title: 'שינוי תמונת הפרופיל', 'aria-label': 'שינוי תמונת הפרופיל', onclick: () => pictureDialog(user.likes || 0) },
+        avatar(user.username), h('span', { class: 'edit-mark', 'aria-hidden': 'true' }, '✎')) : avatar(user.username),
+      h('div', { class: 'who' }, h('h1', null, user.username),
+        h('div', { class: 'hint' }, `@${user.username}`,
+          user.isAdmin ? h('span', { class: 'tag t2' }, 'מנהל') : user.isMod ? h('span', { class: 'tag t3' }, 'מנחה') : null,
+          user.blocked ? h('span', { class: 'tag t4' }, 'חסום') : null)),
+      h('div', { class: 'actions' },
+        state.user && !own ? h('button', { type: 'button', class: `btn${user.followed ? '' : ' primary'}`, onclick: (e) => act(e.currentTarget, async () => {
+          await api(`users/${encodeURIComponent(name)}/follow`, { method: 'POST', body: { on: !user.followed } });
+          await render();
+        }) }, user.followed ? 'ביטול מעקב' : 'מעקב') : null,
+        state.user && !own ? h('a', { class: 'btn', href: `#/chat/${encodeURIComponent(user.username)}` }, 'שליחת הודעה') : null,
+        state.user && !own && isStaff() ? h('button', { type: 'button', class: 'btn', onclick: () => manageUser(user) }, 'פעולות ניהול') : null)),
+    h('div', { class: 'profile-body' },
+      h('nav', { class: 'profile-tabs' }, side('', 'אודות'), side('posts', 'פוסטים', user.replies), side('topics', 'נושאים', user.topics),
+        side('followers', 'עוקבים', user.followers), side('following', 'עוקב אחרי', user.following)),
+      h('div', { class: 'profile-content' }, content.flat().filter(Boolean))),
   ];
 }
 
@@ -836,7 +907,7 @@ async function render() {
       new: () => editorView(params),
       edit: () => editorView(params, Number(arg)),
       users: usersView,
-      user: () => userView(arg, params),
+      user: () => userView(arg, params, rawPath.split('/')[2]),
       notifications: notificationsView,
       chats: chatsView,
       chat: () => chatView(arg),
