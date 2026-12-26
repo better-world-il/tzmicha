@@ -112,7 +112,7 @@ async function adminStatsTab() {
   const list = (title, items, empty) => h('section', { class: 'box' }, h('h3', null, title), items.length ? h('ul', null, items) : h('p', { class: 'hint' }, empty));
   return [
     h('div', { class: 'tiles' },
-      tile('דיווחים פתוחים', c.reports, '#/admin/reports'), tile('נושאים בלי תגובה', c.unanswered), tile('משתמשים', c.users, '#/admin/users'),
+      tile('ממתינים לאישור', state.openPending, '#/admin/pending'), tile('דיווחים פתוחים', c.reports, '#/admin/reports'), tile('נושאים בלי תגובה', c.unanswered), tile('משתמשים', c.users, '#/admin/users'),
       tile('חדשים השבוע', c.usersWeek), tile('נושאים', c.topics), tile('תגובות', c.replies),
       tile('חסומים', c.blocked), tile('בסל המיחזור', c.trash, '#/admin/trash')),
     h('div', { class: 'charts' }, barChart('הרשמות ביום', data.daily.users), barChart('נושאים ביום', data.daily.topics), barChart('תגובות ביום', data.daily.replies)),
@@ -144,8 +144,9 @@ async function adminReportsTab() {
       });
     };
     return h('article', { class: 'box' },
-      h('div', null, h('b', null, first.kind === 'reply' ? 'תגובה בנושא: ' : 'נושא: '),
-        first.deleted ? first.title : h('a', { href: `#/topic/${first.topicId}` }, first.title), ' · מאת ', userLink(first.author)),
+      h('div', null, h('b', null, first.kind === 'message' ? 'הודעה פרטית' : first.kind === 'reply' ? 'תגובה בנושא: ' : 'נושא: '),
+        first.kind === 'message' ? null : first.deleted ? first.title : h('a', { href: `#/topic/${first.topicId}` }, first.title),
+        first.author ? [' · מאת ', userLink(first.author)] : null),
       h('blockquote', { class: 'excerpt' }, plainText(first.excerpt)),
       h('ul', null, list.map((r) => h('li', null, h('b', null, r.reason), r.details ? ` – ${r.details}` : '',
         h('span', { class: 'hint' }, ` · ${r.reporter} · ${ago(r.createdAt)}`)))),
@@ -153,10 +154,59 @@ async function adminReportsTab() {
       h('div', { class: 'actions' },
         first.deleted ? null : h('button', { type: 'button', class: 'btn primary', onclick: handle('delete', 'למחוק את התוכן?') }, 'מחיקת התוכן'),
         h('button', { type: 'button', class: 'btn', onclick: handle('dismiss') }, 'סגירה בלי פעולה'),
-        h('button', { type: 'button', class: 'btn', onclick: (e) => act(e.currentTarget, async () => {
+        first.author ? h('button', { type: 'button', class: 'btn', onclick: (e) => act(e.currentTarget, async () => {
           manageUser((await api(`users/${encodeURIComponent(first.author)}`)).user);
-        }) }, 'פעולות על הכותב')));
+        }) }, 'פעולות על הכותב') : null));
   });
+}
+
+const PENDING_KINDS = { topic: 'נושא חדש', reply: 'תגובה', edit: 'עריכת נושא', message: 'הודעה פרטית', image: 'תמונה' };
+
+async function adminPendingTab() {
+  const { items } = await api('admin/pending');
+  if (!items.length) return [h('div', { class: 'empty' }, 'אין שום דבר שממתין לאישור')];
+  return items.map((item) => {
+    const handle = (action, question) => (e) => {
+      if (question && !confirm(question)) return;
+      act(e.currentTarget, async () => {
+        await api('admin/pending', { method: 'POST', body: { id: item.id, action } });
+        await reload();
+      });
+    };
+    // תמונה חשודה מוצגת רק כשהמנהל בוחר לראות אותה
+    const picture = item.kind === 'image' ? h('div', null) : null;
+    if (picture) picture.append(h('button', { type: 'button', class: 'btn', onclick: (e) => act(e.currentTarget, async () => {
+      const { src } = await api(`admin/pending/${item.id}`);
+      picture.replaceChildren(h('img', { src, alt: 'התמונה הממתינה', class: 'held-image' }));
+    }) }, 'הצגת התמונה'));
+    return h('article', { class: 'box' },
+      h('div', null, h('b', null, PENDING_KINDS[item.kind]), ' · מאת ', userLink(item.author),
+        item.to ? ` · אל ${item.to}` : null, item.topicTitle ? ` · בנושא: ${item.topicTitle}` : null,
+        h('span', { class: 'hint' }, ` · ${ago(item.createdAt)}`)),
+      h('div', { class: 'hint' }, `נעצר בגלל: ${item.reason}`),
+      item.title ? h('h3', null, item.title) : null,
+      item.body ? h('blockquote', { class: 'excerpt held' }, item.body) : null,
+      item.link ? h('div', { class: 'hint', dir: 'ltr' }, item.link) : null,
+      picture,
+      h('div', { class: 'actions' },
+        h('button', { type: 'button', class: 'btn primary', onclick: handle('approve') }, 'אישור ופרסום'),
+        h('button', { type: 'button', class: 'btn', onclick: handle('reject', 'לדחות? התוכן יימחק ולא יפורסם.') }, 'דחייה')));
+  });
+}
+
+async function adminMessagesTab(params) {
+  const a = params.get('a');
+  const b = params.get('b');
+  if (a && b) {
+    const { messages } = await api(`admin/messages?${new URLSearchParams({ a, b })}`);
+    return [h('a', { class: 'btn', href: '#/admin/messages' }, 'לכל השיחות'), h('h2', null, `${a} ו${b}`),
+      messages.map((m) => h('div', { class: 'box' }, h('b', null, m.author), h('span', { class: 'hint' }, ` · ${dateTime(m.createdAt)}`),
+        h('blockquote', { class: 'excerpt held' }, m.body)))];
+  }
+  const { chats } = await api('admin/messages');
+  if (!chats.length) return [h('div', { class: 'empty' }, 'עדיין אין הודעות פרטיות')];
+  return chats.map((c) => h('a', { class: 'note', href: hashFor('admin/messages', { a: c.a, b: c.b }) },
+    h('div', { class: 'content' }, h('b', null, `${c.a} ו${c.b}`), h('div', { class: 'hint' }, `${c.n} הודעות · ${ago(c.createdAt)}`))));
 }
 
 async function adminUsersTab(params) {
@@ -239,14 +289,16 @@ async function adminSettingsTab() {
 async function adminView(tab, params) {
   if (!requireLogin()) return [];
   if (!isStaff()) return [h('div', { class: 'box error' }, 'העמוד הזה לצוות הניהול בלבד')];
-  const tabs = [['stats', 'לוח בקרה'], ['reports', 'דיווחים'], ['users', 'משתמשים'], ['images', 'תמונות'], ['trash', 'סל מיחזור'],
+  const tabs = [['stats', 'לוח בקרה'], ['pending', 'ממתינים לאישור'], ['reports', 'דיווחים'], ['users', 'משתמשים'], ['images', 'תמונות'],
+    state.user.isAdmin ? ['messages', 'הודעות פרטיות'] : null, ['trash', 'סל מיחזור'],
     state.user.isAdmin ? ['settings', 'הגדרות'] : null].filter(Boolean);
-  const views = { stats: adminStatsTab, reports: adminReportsTab, users: adminUsersTab, images: adminImagesTab, trash: adminTrashTab, settings: adminSettingsTab };
+  const views = { stats: adminStatsTab, pending: adminPendingTab, messages: adminMessagesTab, reports: adminReportsTab, users: adminUsersTab, images: adminImagesTab, trash: adminTrashTab, settings: adminSettingsTab };
   const name = tabs.some(([key]) => key === tab) ? tab : 'stats';
   return [
     h('h1', null, 'ניהול'),
     h('nav', { class: 'admin-tabs' }, tabs.map(([key, label]) => h('a', { href: `#/admin/${key}`, class: key === name ? 'active' : null }, label,
-      key === 'reports' && state.openReports ? h('span', { class: 'badge' }, String(state.openReports)) : null))),
+      key === 'reports' && state.openReports ? h('span', { class: 'badge' }, String(state.openReports)) : null,
+      key === 'pending' && state.openPending ? h('span', { class: 'badge' }, String(state.openPending)) : null))),
     ...(await views[name](params)),
   ];
 }

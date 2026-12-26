@@ -9,6 +9,25 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <div id="entry" role="dialog" aria-modal="true" aria-labelledby="entry-title">
+    <div class="entry-card">
+      <img src="logo.svg" alt="" width="56" height="56">
+      <div id="entry-step1">
+        <h1 id="entry-title">כללי הפורום</h1>
+        <p id="entry-status" class="hint" role="status">טוען מהשרת...</p>
+        <div id="entry-rules"></div>
+        <button type="button" class="btn primary" id="entry-next" disabled>הבא</button>
+      </div>
+      <div id="entry-step2" hidden>
+        <h1>לפני שנכנסים</h1>
+        <p>האם אתם מסכימים לשמור על כללי הפורום?</p>
+        <div class="entry-actions">
+          <button type="button" class="btn" id="entry-agree" aria-pressed="false">כן, אני מסכים</button>
+          <button type="button" class="btn primary" id="entry-ok" disabled>הבא</button>
+        </div>
+      </div>
+    </div>
+  </div>
   <div class="layout">
     <nav class="side side-main" id="nav"></nav>
     <main>

@@ -40,7 +40,9 @@ function inline(value, depth = 0) {
     out.push(value.slice(last, match.index));
     last = match.index + match[0].length;
     if (g.code !== undefined) out.push(h('code', { dir: 'auto' }, g.code));
-    else if (g.image) out.push(h('img', { src: g.image, alt: g.alt, loading: 'lazy', referrerpolicy: 'no-referrer' }));
+    // מוצגות רק תמונות שהועלו לפורום ונבדקו. תמונה מאתר אחר מוצגת כקישור
+    else if (g.image) out.push(g.image.startsWith(`${API}/api/img/`)
+      ? h('img', { src: g.image, alt: g.alt, loading: 'lazy', referrerpolicy: 'no-referrer' }) : outside(g.image, g.alt || 'קישור לתמונה'));
     else if (g.href) out.push(outside(g.href, inner(g.label)));
     else if (g.color) out.push(h('span', { style: `color:${g.color}` }, inner(g.colored)));
     else if (g.spoiler !== undefined) out.push(...spoiler(inner(g.spoiler)));
@@ -136,7 +138,6 @@ const TOOL_ICONS = {
   numbers: 'M10 6h11M10 12h11M10 18h11M4 4h1v5M4 9h2M4 15h2v2H4v3h2',
   code: 'M16 18l6-6-6-6M8 6l-6 6 6 6',
   link: 'M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1',
-  image: 'M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3M21 15l-5-5L5 21',
   quote: 'M7 7H4v6h4c0 2-1 3-3 4M17 7h-3v6h4c0 2-1 3-3 4',
   right: 'M3 6h18M9 12h12M6 18h15',
   center: 'M3 6h18M7 12h10M5 18h14',
@@ -155,7 +156,7 @@ const EMOJIS = ['🙂', '😀', '😂', '😉', '😍', '🤔', '😎', '😢', 
 const HELP = [
   ['**מודגש**', 'טקסט מודגש'], ['*נטוי*', 'טקסט נטוי'], ['~~מחוק~~', 'קו חוצה'], ['# כותרת', 'כותרת (אפשר עד ###)'],
   ['- פריט', 'רשימה'], ['1. פריט', 'רשימה ממוספרת'], ['> ציטוט', 'ציטוט'], ['`קוד`', 'קוד בתוך שורה'], ['```', 'שורה כזו לפני ואחרי קוד ארוך'],
-  ['[טקסט](https://...)', 'קישור'], ['![תיאור](https://...)', 'תמונה מקישור'], ['%(#d32f2f)[טקסט]', 'צבע'],
+  ['[טקסט](https://...)', 'קישור'], ['%(#d32f2f)[טקסט]', 'צבע'],
   ['|-טקסט-|', 'מרכז'], ['||טקסט||', 'ספוילר'], ['@שם', 'תיוג משתמש'],
 ];
 
@@ -269,8 +270,9 @@ function editor(area) {
       if (send) send.disabled = true;
       let result = '';
       try {
-        const { url } = await api('images', { method: 'POST', body: await shrinkImage(file) });
+        const { url, pending } = await api('images', { method: 'POST', body: await shrinkImage(file) });
         result = `![תמונה](${url})\n`;
+        if (pending) toast('התמונה נשלחה לבדיקה ותוצג אחרי אישור מנהל');
       } catch (error) {
         toast(error.message);
       }
@@ -313,7 +315,6 @@ function editor(area) {
     tool('link', 'קישור', () => { const url = address('כתובת הקישור'); if (url) wrap('[', `](${url})`, 'טקסט הקישור'); }),
     tool('upload', 'העלאת תמונה (אפשר גם להדביק או לגרור)', () => picker.click()),
     picker,
-    tool('image', 'תמונה מקישור', () => { const url = address('כתובת התמונה'); if (url) wrap('![', `](${url})`, 'תיאור התמונה'); }),
     color,
     tool('right', 'יישור לימין', () => lines('', '-|', 'טקסט')),
     tool('center', 'מרכוז', () => lines('|-', '-|', 'טקסט')),
