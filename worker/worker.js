@@ -27,6 +27,8 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS messages_from ON messages (from_id, to_id)`,
   // מי צופה עכשיו בכל נושא
   `CREATE TABLE IF NOT EXISTS viewers (topic_id INTEGER NOT NULL, user_id INTEGER NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id))`,
+  `CREATE TABLE IF NOT EXISTS follows (follower_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (follower_id, user_id))`,
+  `CREATE INDEX IF NOT EXISTS follows_user ON follows (user_id)`,
   `CREATE TABLE IF NOT EXISTS rate (k TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS rate_k ON rate (k, created_at)`,
   `CREATE TABLE IF NOT EXISTS phone_codes (phone_hash TEXT PRIMARY KEY, code TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
@@ -50,7 +52,7 @@ const SCHEMA = [
 ];
 
 // עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
@@ -62,6 +64,11 @@ const MIGRATIONS = [
   'ALTER TABLE uploads ADD COLUMN held INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN google_sub TEXT',
   'ALTER TABLE users ADD COLUMN avatar TEXT',
+  'ALTER TABLE users ADD COLUMN cover TEXT',
+  'ALTER TABLE users ADD COLUMN color TEXT',
+  "ALTER TABLE users ADD COLUMN about TEXT NOT NULL DEFAULT ''",
+  'ALTER TABLE users ADD COLUMN views INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0',
 ];
 
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
@@ -141,7 +148,10 @@ async function currentUser(env, request) {
   if (!token) return null;
   const user = await one(env, `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = ? AND s.expires_at > ?`, await sha256(token), Date.now());
-  return user && !isBlocked(user) ? user : null;
+  if (!user || isBlocked(user)) return null;
+  // "נראה לאחרונה" נשמר לכל היותר פעם ב-5 דקות, כדי לא לכתוב למסד בכל פנייה
+  if (Date.now() - user.last_seen > 300000) await run(env, 'UPDATE users SET last_seen = ? WHERE id = ?', Date.now(), user.id);
+  return user;
 }
 
 async function startSession(env, user) {
@@ -805,6 +815,7 @@ async function uploadImage(env, request, me, origin) {
 
 // תמונת פרופיל מותרת למי שקיבל יותר מ-5 לייקים מאחרים
 const AVATAR_LIKES = 5;
+const AVATAR_COLORS = ['#f44336', '#e91e63', '#9c27b0', '#673ab7', '#3f51b5', '#2196f3', '#009688', '#1b5e20', '#33691e', '#827717', '#e65100', '#ff5722', '#795548', '#607d8b', '#00bcd4', '#ffc107', '#8bc34a', '#9e9e9e', '#ad1457', '#004d40'];
 const likesFromOthers = async (env, userId) => (await one(env, `SELECT COUNT(*) AS n FROM likes l JOIN topics t ON t.id = l.topic_id
   WHERE t.user_id = ? AND t.deleted = 0 AND l.user_id != t.user_id`, userId)).n;
 
@@ -812,7 +823,8 @@ const likesFromOthers = async (env, userId) => (await one(env, `SELECT COUNT(*) 
 async function listAvatars(env) {
   const rows = await all(env, `SELECT u.username, u.avatar FROM users u
     JOIN uploads p ON p.name = u.avatar AND p.user_id = u.id AND p.held = 0`);
-  return { avatars: Object.fromEntries(rows.map((r) => [r.username, r.avatar])) };
+  const colored = await all(env, 'SELECT username, color FROM users WHERE color IS NOT NULL');
+  return { avatars: Object.fromEntries(rows.map((r) => [r.username, r.avatar])), colors: Object.fromEntries(colored.map((r) => [r.username, r.color])) };
 }
 
 async function setAvatar(env, me, name) {
@@ -825,6 +837,61 @@ async function setAvatar(env, me, name) {
   if (!image) fail(404, 'התמונה לא נמצאה');
   await run(env, 'UPDATE users SET avatar = ? WHERE id = ?', name, me.id);
   return { ok: true, pending: !!image.held };
+}
+
+async function userProfile(env, u, me, countView) {
+  if (countView && (!me || me.id !== u.id)) await run(env, 'UPDATE users SET views = views + 1 WHERE id = ?', u.id);
+  const row = await one(env, `SELECT u.views, u.about, u.last_seen AS lastSeen,
+    (SELECT p.name FROM uploads p WHERE p.name = u.cover AND p.user_id = u.id AND p.held = 0) AS cover,
+    (SELECT COUNT(*) FROM topics t WHERE t.user_id = u.id AND t.deleted = 0) AS topics,
+    (SELECT COUNT(*) FROM replies r JOIN topics t ON t.id = r.topic_id WHERE r.user_id = u.id AND r.deleted = 0 AND t.deleted = 0) AS replies,
+    (SELECT COUNT(*) FROM follows f WHERE f.user_id = u.id) AS followers,
+    (SELECT COUNT(*) FROM follows f WHERE f.follower_id = u.id) AS following,
+    EXISTS (SELECT 1 FROM follows f WHERE f.user_id = u.id AND f.follower_id = ?) AS followed
+    FROM users u WHERE u.id = ?`, me ? me.id : 0, u.id);
+  return { user: { username: u.username, createdAt: u.created_at, isAdmin: !!u.is_admin, isMod: !!u.is_mod, blocked: isBlocked(u),
+    likes: await likesFromOthers(env, u.id), ...row, followed: !!row.followed } };
+}
+
+async function followList(env, u, kind) {
+  const [mine, other] = kind === 'followers' ? ['user_id', 'follower_id'] : ['follower_id', 'user_id'];
+  const rows = await all(env, `SELECT u.username FROM follows f JOIN users u ON u.id = f.${other}
+    WHERE f.${mine} = ? ORDER BY f.created_at DESC LIMIT 200`, u.id);
+  return { users: rows.map((r) => r.username) };
+}
+
+const userPosts = async (env, u) => ({ posts: await all(env, `SELECT t.id AS topicId, t.title, substr(r.body, 1, 300) AS body, r.created_at AS createdAt
+  FROM replies r JOIN topics t ON t.id = r.topic_id WHERE r.user_id = ? AND r.deleted = 0 AND t.deleted = 0 ORDER BY r.id DESC LIMIT 50`, u.id) });
+
+// עריכת הפרופיל שלי: טקסט "אודות" ותמונת נושא
+async function setProfile(env, me, body) {
+  // צבע הרקע של האות פתוח לכולם
+  if (typeof body.color === 'string') {
+    if (!AVATAR_COLORS.includes(body.color)) fail(400, 'צבע לא מוכר');
+    await run(env, 'UPDATE users SET color = ? WHERE id = ?', body.color, me.id);
+  }
+  if (typeof body.about === 'string') {
+    const about = body.about.trim().slice(0, 500);
+    if (about) {
+      await limit(env, `about:${me.id}`, 10, 60);
+      await checkWords(env, about);
+      const reasons = await inspectText(env, about);
+      if (reasons.length) fail(400, `הטקסט לא נשמר: ${reasons.join(', ')}`);
+    }
+    await run(env, 'UPDATE users SET about = ? WHERE id = ?', about, me.id);
+  }
+  if (typeof body.cover === 'string') {
+    if (!body.cover) {
+      await run(env, 'UPDATE users SET cover = NULL WHERE id = ?', me.id);
+      return { ok: true };
+    }
+    if (!me.is_admin && (await likesFromOthers(env, me.id)) <= AVATAR_LIKES) fail(403, 'תמונת נושא אפשרית אחרי יותר מ-5 לייקים');
+    const image = await one(env, 'SELECT held FROM uploads WHERE name = ? AND user_id = ?', body.cover, me.id);
+    if (!image) fail(404, 'התמונה לא נמצאה');
+    await run(env, 'UPDATE users SET cover = ? WHERE id = ?', body.cover, me.id);
+    return { ok: true, pending: !!image.held };
+  }
+  return { ok: true };
 }
 
 async function serveImage(env, name) {
@@ -950,6 +1017,8 @@ async function route(env, request, url) {
     return { user: publicUser(me), unreadNotifications: row.n, unreadMessages: row.m, banner, warnings, openReports, openPending };
   }
 
+  if (section === 'profile' && method === 'POST') { needUser(); return setProfile(env, me, await readBody()); }
+
   if (section === 'avatars') {
     if (method === 'GET') return listAvatars(env);
     if (method === 'POST') { needUser(); return setAvatar(env, me, String((await readBody()).name || '')); }
@@ -1064,8 +1133,17 @@ async function route(env, request, url) {
     }
     if (method === 'GET') {
       const u = await findUser(env, arg);
-      return { user: { username: u.username, createdAt: u.created_at, isAdmin: !!u.is_admin, isMod: !!u.is_mod, blocked: isBlocked(u),
-        likes: await likesFromOthers(env, u.id) } };
+      if (sub === 'followers' || sub === 'following') return followList(env, u, sub);
+      if (sub === 'posts') return userPosts(env, u);
+      return userProfile(env, u, me, url.searchParams.get('view') === '1');
+    }
+    if (method === 'POST' && sub === 'follow') {
+      needUser();
+      const target = await findUser(env, arg);
+      if (target.id === me.id) fail(400, 'אי אפשר לעקוב אחרי עצמכם');
+      if ((await readBody()).on) await run(env, 'INSERT OR IGNORE INTO follows (follower_id, user_id, created_at) VALUES (?, ?, ?)', me.id, target.id, Date.now());
+      else await run(env, 'DELETE FROM follows WHERE follower_id = ? AND user_id = ?', me.id, target.id);
+      return { ok: true };
     }
     if (method === 'POST' && sub === 'warn') {
       needStaff();
