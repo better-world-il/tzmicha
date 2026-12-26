@@ -98,6 +98,7 @@ button.stat:hover { background: var(--blue-soft); }
 }
 .topic-layout { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 20px; align-items: start; }
 .topic-posts > article.post { scroll-margin-top: 12px; }
+.topic-posts > article.post .actions { justify-content: flex-end; }
 .timeline { position: sticky; top: 16px; }
 .tl-nav { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .tl-track { position: relative; width: 100%; height: 220px; border-right: 2px solid var(--line); cursor: pointer; touch-action: none; }
