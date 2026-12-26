@@ -2,6 +2,7 @@
 // צריך חיבור D1 בשם DB. הטבלאות נוצרות לבד בפעם הראשונה.
 // צריך גם חיבור Workers AI בשם AI, לבדיקה האוטומטית. בלעדיו כל תוכן ממתין לאישור מנהל.
 // אימות טלפון (אופציונלי): שני Secrets בשם VERIFY_PHONE (מספר המערכת בימות המשיח) ו-YEMOT_SECRET (סיסמה שאתם בוחרים).
+// אופציונלי: משתנה GOOGLE_CLIENT_ID (מזהה לקוח מגוגל, לא סוד) מפעיל "התחברות עם גוגל".
 // אופציונלי: משתנה ALLOWED_ORIGIN (למשל https://name.github.io) כדי שרק האתר שלך יוכל לפנות לשרת מדפדפן.
 
 const SCHEMA = [
@@ -42,10 +43,12 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, user_id INTEGER NOT NULL,
     data TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS pending_user ON pending (user_id)`,
+  // מי כבר ראה את הכללים. נשמר רק גיבוב סודי של כתובת ה-IP, לא הכתובת
+  `CREATE TABLE IF NOT EXISTS agreed_ips (ip_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`,
 ];
 
 // עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
@@ -55,6 +58,7 @@ const MIGRATIONS = [
   'ALTER TABLE topics ADD COLUMN deleted_at INTEGER',
   'ALTER TABLE topics ADD COLUMN deleted_by INTEGER',
   'ALTER TABLE uploads ADD COLUMN held INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE users ADD COLUMN google_sub TEXT',
 ];
 
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
@@ -100,7 +104,7 @@ async function limit(env, key, max, minutes) {
   if (Math.random() < 0.01) await run(env, 'DELETE FROM rate WHERE created_at < ?', now - 86400000);
 }
 
-const publicUser = (u) => u && ({ username: u.username, isAdmin: !!u.is_admin, isMod: !!u.is_mod });
+const publicUser = (u) => u && ({ username: u.username, isAdmin: !!u.is_admin, isMod: !!u.is_mod, google: !!u.google_sub });
 // צוות הניהול: מנהלים ומנחים
 const isStaff = (u) => !!u && !!(u.is_admin || u.is_mod);
 // חסימה עם blocked_until = 0 היא ללא הגבלת זמן
@@ -119,6 +123,9 @@ async function prepareDatabase(env) {
   for (const sql of MIGRATIONS) {
     try { await run(env, sql); } catch (error) { if (!/duplicate column/i.test(String(error && error.message))) throw error; }
   }
+  // חשבון גוגל אחד שייך למשתמש אחד בלבד
+  await run(env, 'CREATE UNIQUE INDEX IF NOT EXISTS users_google ON users (google_sub)');
+  await run(env, "INSERT OR IGNORE INTO settings (k, v) VALUES ('ip_salt', ?)", randomHex(16));
   // צפיית מנהל בהודעות פרטיות חלה רק על מה שנשלח אחרי שהמשתמשים קיבלו על כך הודעה
   await run(env, "INSERT OR IGNORE INTO settings (k, v) VALUES ('pm_since', ?)", String(Date.now()));
   await run(env, "INSERT OR REPLACE INTO settings (k, v) VALUES ('schema', ?)", String(SCHEMA_VERSION));
@@ -146,6 +153,45 @@ function authInput(body) {
   if (!/^[\p{L}\p{N}_-]+$/u.test(username)) fail(400, 'בשם משתמש מותר: אותיות, מספרים, מקף וקו תחתון (בלי רווחים)');
   if (typeof body.key !== 'string' || !/^[0-9a-f]{64}$/.test(body.key)) fail(400, 'סיסמה לא תקינה');
   return { username, key: body.key };
+}
+
+/* ---------- התחברות עם גוגל ---------- */
+
+const GOOGLE_CERTS = 'https://www.googleapis.com/oauth2/v3/certs';
+let googleKeys = { at: 0, keys: [] };
+const fromBase64Url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const jsonPart = (s) => JSON.parse(new TextDecoder().decode(fromBase64Url(s)));
+
+async function googleKey(kid) {
+  const age = Date.now() - googleKeys.at;
+  if (age > 3600000 || (age > 60000 && !googleKeys.keys.some((k) => k.kid === kid))) {
+    const response = await fetch(GOOGLE_CERTS);
+    if (!response.ok) fail(502, 'לא הצלחנו לאמת מול גוגל. נסו שוב');
+    googleKeys = { at: Date.now(), keys: (await response.json()).keys || [] };
+  }
+  return googleKeys.keys.find((k) => k.kid === kid);
+}
+
+// בודק שהאישור באמת נחתם בידי גוגל ושנועד לאתר הזה, ומחזיר את המזהה הקבוע של החשבון
+async function googleSub(env, credential) {
+  if (!env.GOOGLE_CLIENT_ID) fail(400, 'התחברות עם גוגל עוד לא הופעלה');
+  const bad = 'האישור מגוגל לא תקין. נסו שוב';
+  const [head, body, signature, extra] = String(credential || '').split('.');
+  if (!signature || extra !== undefined) fail(400, bad);
+  let header, claims, sig;
+  try { header = jsonPart(head); claims = jsonPart(body); sig = fromBase64Url(signature); } catch { fail(400, bad); }
+  const jwk = header.alg === 'RS256' && await googleKey(header.kid);
+  if (!jwk) fail(400, bad);
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  const signed = new TextEncoder().encode(`${head}.${body}`);
+  const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, sig, signed);
+  if (!ok || claims.aud !== env.GOOGLE_CLIENT_ID || !['accounts.google.com', 'https://accounts.google.com'].includes(claims.iss)
+    || !(claims.exp * 1000 > Date.now()) || typeof claims.sub !== 'string' || !claims.sub) fail(400, bad);
+  return claims.sub;
+}
+
+async function ipHash(env, ip) {
+  return sha256(`ip:${await getSetting(env, 'ip_salt', '')}:${env.YEMOT_SECRET || ''}:${ip}`);
 }
 
 /* ---------- אימות טלפון ---------- */
@@ -798,7 +844,32 @@ async function route(env, request, url) {
     return startSession(env, user);
   }
 
-  if (method === 'GET' && section === 'signup') return { phoneRequired: phoneRequired(env), callTo: phoneRequired(env) ? env.VERIFY_PHONE : null };
+  if (method === 'GET' && section === 'signup') {
+    return { phoneRequired: phoneRequired(env), callTo: phoneRequired(env) ? env.VERIFY_PHONE : null, googleClientId: env.GOOGLE_CLIENT_ID || null };
+  }
+
+  // התחברות עם גוגל: רק למי שכבר נרשם ושייך את החשבון בעצמו
+  if (method === 'POST' && section === 'google' && arg === 'login') {
+    await limit(env, `google:${await sha256(ip)}`, 20, 15);
+    const sub = await googleSub(env, (await readBody()).credential);
+    const user = await one(env, 'SELECT * FROM users WHERE google_sub = ?', sub);
+    if (!user) fail(404, 'החשבון הזה לא משויך לאתר. התחברו בדרך הרגילה (שם משתמש וסיסמה), ובדף הפרופיל הפעילו את ההתחברות עם גוגל');
+    if (isBlocked(user)) fail(403, blockMessage(user));
+    return startSession(env, user);
+  }
+  if (method === 'POST' && section === 'google' && arg === 'link') {
+    needUser();
+    await limit(env, `google-link:${me.id}`, 10, 15);
+    const sub = await googleSub(env, (await readBody()).credential);
+    if (await one(env, 'SELECT 1 AS x FROM users WHERE google_sub = ? AND id != ?', sub, me.id)) fail(409, 'חשבון הגוגל הזה כבר משויך למשתמש אחר');
+    await run(env, 'UPDATE users SET google_sub = ? WHERE id = ?', sub, me.id);
+    return { ok: true };
+  }
+  if (method === 'POST' && section === 'google' && arg === 'unlink') {
+    needUser();
+    await run(env, 'UPDATE users SET google_sub = NULL WHERE id = ?', me.id);
+    return { ok: true };
+  }
 
   if (method === 'POST' && section === 'login') {
     const { username, key } = authInput(await readBody());
@@ -838,7 +909,17 @@ async function route(env, request, url) {
     return deleteImage(env, arg || '', me);
   }
 
-  if (method === 'GET' && section === 'site') return { rules: await getSetting(env, 'rules', DEFAULT_RULES) };
+  if (method === 'GET' && section === 'site') {
+    return {
+      rules: await getSetting(env, 'rules', DEFAULT_RULES),
+      agreed: !!(await one(env, 'SELECT 1 AS x FROM agreed_ips WHERE ip_hash = ?', await ipHash(env, ip))),
+      googleClientId: env.GOOGLE_CLIENT_ID || null,
+    };
+  }
+  if (method === 'POST' && section === 'agree') {
+    await run(env, 'INSERT OR IGNORE INTO agreed_ips (ip_hash, created_at) VALUES (?, ?)', await ipHash(env, ip), Date.now());
+    return { ok: true };
+  }
 
   if (method === 'POST' && section === 'warnings' && sub === 'seen') {
     needUser();
