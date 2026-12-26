@@ -4,7 +4,7 @@ window.FORUM_CONFIG = {
   // לדוגמה: 'https://tzmicha.yourname.workers.dev'
   apiUrl: 'https://tzmicha.0583283388z.workers.dev',
 
-  name: 'פורום צמיחה',
+  name: 'בית היוצר',
   slogan: 'רעיונות לתוכנות שהופכים למציאות',
 
   // הקישור בתפריט לפורום מתמחים טופ
