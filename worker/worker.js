@@ -29,6 +29,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS viewers (topic_id INTEGER NOT NULL, user_id INTEGER NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id))`,
   `CREATE TABLE IF NOT EXISTS follows (follower_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (follower_id, user_id))`,
   `CREATE INDEX IF NOT EXISTS follows_user ON follows (user_id)`,
+  `CREATE TABLE IF NOT EXISTS reply_likes (reply_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (reply_id, user_id))`,
   `CREATE TABLE IF NOT EXISTS rate (k TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS rate_k ON rate (k, created_at)`,
   `CREATE TABLE IF NOT EXISTS phone_codes (phone_hash TEXT PRIMARY KEY, code TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
@@ -52,7 +53,7 @@ const SCHEMA = [
 ];
 
 // עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
@@ -317,8 +318,10 @@ async function getTopic(env, id, me, countView) {
     ...(countView ? [q(env, 'UPDATE topics SET views = views + 1 WHERE id = ? AND deleted = 0', id)] : []),
     q(env, `SELECT ${TOPIC_COLUMNS}, t.body FROM topics t JOIN users u ON u.id = t.user_id
       WHERE t.id = ? AND t.deleted = 0`, me ? me.id : 0, id),
-    q(env, `SELECT r.id, r.body, r.created_at AS createdAt, u.username AS author
-      FROM replies r JOIN users u ON u.id = r.user_id WHERE r.topic_id = ? AND r.deleted = 0 ORDER BY r.id LIMIT 500`, id),
+    q(env, `SELECT r.id, r.body, r.created_at AS createdAt, u.username AS author,
+        (SELECT COUNT(*) FROM reply_likes l WHERE l.reply_id = r.id) AS likes,
+        EXISTS (SELECT 1 FROM reply_likes l WHERE l.reply_id = r.id AND l.user_id = ?) AS liked
+      FROM replies r JOIN users u ON u.id = r.user_id WHERE r.topic_id = ? AND r.deleted = 0 ORDER BY r.id LIMIT 500`, me ? me.id : 0, id),
     q(env, `SELECT t.id, t.title, t.link, u.username AS author FROM topics t JOIN users u ON u.id = t.user_id
       WHERE t.idea_id = ? AND t.deleted = 0 ORDER BY t.id`, id),
   ]);
@@ -816,8 +819,19 @@ async function uploadImage(env, request, me, origin) {
 // תמונת פרופיל מותרת למי שקיבל יותר מ-5 לייקים מאחרים
 const AVATAR_LIKES = 5;
 const AVATAR_COLORS = ['#f44336', '#e91e63', '#9c27b0', '#673ab7', '#3f51b5', '#2196f3', '#009688', '#1b5e20', '#33691e', '#827717', '#e65100', '#ff5722', '#795548', '#607d8b', '#00bcd4', '#ffc107', '#8bc34a', '#9e9e9e', '#ad1457', '#004d40'];
-const likesFromOthers = async (env, userId) => (await one(env, `SELECT COUNT(*) AS n FROM likes l JOIN topics t ON t.id = l.topic_id
-  WHERE t.user_id = ? AND t.deleted = 0 AND l.user_id != t.user_id`, userId)).n;
+// מוניטין: לייקים מאחרים על נושאים ועל תגובות
+const likesFromOthers = async (env, userId) => (await one(env, `SELECT
+  (SELECT COUNT(*) FROM likes l JOIN topics t ON t.id = l.topic_id WHERE t.user_id = ?1 AND t.deleted = 0 AND l.user_id != ?1) +
+  (SELECT COUNT(*) FROM reply_likes l JOIN replies r ON r.id = l.reply_id JOIN topics t ON t.id = r.topic_id
+    WHERE r.user_id = ?1 AND r.deleted = 0 AND t.deleted = 0 AND l.user_id != ?1) AS n`, userId)).n;
+
+async function toggleReplyLike(env, id, me) {
+  if (!(await one(env, 'SELECT 1 AS x FROM replies r JOIN topics t ON t.id = r.topic_id WHERE r.id = ? AND r.deleted = 0 AND t.deleted = 0', id))) fail(404, 'התגובה לא נמצאה');
+  const removed = await run(env, 'DELETE FROM reply_likes WHERE reply_id = ? AND user_id = ?', id, me.id);
+  const liked = !removed.meta.changes;
+  if (liked) await run(env, 'INSERT OR IGNORE INTO reply_likes (reply_id, user_id, created_at) VALUES (?, ?, ?)', id, me.id, Date.now());
+  return { liked, likes: (await one(env, 'SELECT COUNT(*) AS n FROM reply_likes WHERE reply_id = ?', id)).n };
+}
 
 // תמונה שממתינה לאישור מנהל או נמחקה לא מופיעה ברשימה
 async function listAvatars(env) {
@@ -1111,6 +1125,7 @@ async function route(env, request, url) {
     }
   }
 
+  if (section === 'replies' && method === 'POST' && sub === 'like') { needUser(); return toggleReplyLike(env, id, me); }
   if (section === 'replies' && method === 'DELETE') {
     needUser();
     const reply = (await one(env, 'SELECT * FROM replies WHERE id = ? AND deleted = 0', id)) || fail(404, 'התגובה לא נמצאה');
