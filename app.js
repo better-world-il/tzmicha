@@ -529,6 +529,7 @@ async function userView(name, params) {
       h('div', { class: 'actions' },
         other ? h('a', { class: 'btn primary', href: `#/chat/${encodeURIComponent(user.username)}` }, 'שליחת הודעה') : null,
         other && isStaff() ? h('button', { type: 'button', class: 'btn', onclick: () => manageUser(user) }, 'פעולות ניהול') : null))),
+    state.user && !other ? googleSettings() : null,
     h('h2', null, 'נושאים'),
     data.topics.length ? data.topics.map(topicRow) : h('div', { class: 'empty' }, 'עדיין אין נושאים'),
     h('div', { class: 'actions' },
@@ -594,6 +595,64 @@ async function chatView(name) {
 
 /* ---------- כניסה וחוקים ---------- */
 
+// הקוד של גוגל נטען רק כשצריך כפתור
+let googleLoading;
+function loadGoogle() {
+  googleLoading ||= new Promise((resolve, reject) => {
+    const script = h('script', { src: 'https://accounts.google.com/gsi/client', async: true });
+    script.onload = resolve;
+    script.onerror = () => { googleLoading = null; script.remove(); reject(new Error('ההתחברות של גוגל לא נטענה. אולי הסינון חוסם את accounts.google.com')); };
+    document.head.append(script);
+  });
+  return googleLoading;
+}
+
+function googleButton(clientId, onCredential) {
+  const box = h('div', { class: 'google' });
+  loadGoogle().then(() => setTimeout(() => {
+    google.accounts.id.initialize({ client_id: clientId, callback: (r) => onCredential(r.credential) });
+    google.accounts.id.renderButton(box, { theme: 'outline', size: 'large', text: 'signin_with', locale: 'he', width: 280 });
+  })).catch((failure) => { box.textContent = failure.message; });
+  return box;
+}
+
+// חלון עם כפתור גוגל לשיוך החשבון למשתמש המחובר
+function linkGoogle(clientId) {
+  const error = h('div', { class: 'error', role: 'alert' });
+  const dialog = openDialog('שיוך חשבון גוגל', h('p', null, 'לוחצים על הכפתור ובוחרים את החשבון. אחר כך אפשר להתחבר לאתר בלחיצה.'),
+    googleButton(clientId, async (credential) => {
+      try {
+        await api('google/link', { method: 'POST', body: { credential } });
+        dialog.close();
+        toast('חשבון הגוגל שויך. מעכשיו אפשר להתחבר איתו');
+        await refreshMe();
+        if (location.hash.startsWith('#/user/')) render();
+      } catch (failure) { error.textContent = failure.message; }
+    }), error);
+}
+
+// השאלה שמופיעה מיד אחרי ההרשמה
+function offerGoogle(clientId) {
+  const dialog = openDialog('חשבון גוגל', h('p', null, 'האם תרצו לשייך את חשבון הגוגל שלכם? כך תוכלו להתחבר בלחיצה.'),
+    h('div', { class: 'actions' },
+      h('button', { type: 'button', class: 'btn primary', onclick: () => { dialog.close(); linkGoogle(clientId); } }, 'כן'),
+      h('button', { type: 'button', class: 'btn', onclick: () => dialog.close() }, 'לא')));
+}
+
+function googleSettings() {
+  const clientId = state.googleClientId;
+  if (!clientId) return null;
+  return h('div', { class: 'box' }, h('b', null, 'התחברות עם גוגל'),
+    h('p', { class: 'hint' }, state.user.google ? 'חשבון הגוגל שלכם משויך.' : 'לא משויך חשבון גוגל.'),
+    state.user.google
+      ? h('button', { type: 'button', class: 'btn', onclick: (e) => act(e.currentTarget, async () => {
+        await api('google/unlink', { method: 'POST' });
+        await refreshMe();
+        render();
+      }) }, 'ביטול השיוך')
+      : h('button', { type: 'button', class: 'btn primary', onclick: () => linkGoogle(clientId) }, 'הפעלת התחברות עם גוגל'));
+}
+
 // אזור אימות הטלפון בטופס ההרשמה: מתקשרים, שומעים קוד ומקלידים אותו כאן
 function phoneSection(callTo) {
   const input = h('input', { name: 'phone', type: 'tel', inputmode: 'tel', dir: 'ltr', maxlength: 15, placeholder: 'מספר הטלפון שלכם', 'aria-label': 'טלפון' });
@@ -609,7 +668,7 @@ function phoneSection(callTo) {
 }
 
 async function loginView() {
-  const { phoneRequired, callTo } = await api('signup').catch(() => ({ phoneRequired: false }));
+  const { phoneRequired, callTo, googleClientId } = await api('signup').catch(() => ({ phoneRequired: false }));
   const phone = phoneRequired ? phoneSection(callTo) : null;
   const error = h('div', { class: 'error', role: 'alert' });
   let mode = 'login';
@@ -627,16 +686,28 @@ async function loginView() {
       const body = { username, key: await passwordKey(username, password) };
       if (mode === 'register' && phone) Object.assign(body, phone.values());
       const data = await api(mode, { method: 'POST', body });
-      localStorage.setItem('token', data.token);
-      await refreshMe();
-      const back = sessionStorage.getItem('returnTo');
-      sessionStorage.removeItem('returnTo');
-      location.hash = back || '#/ideas';
+      const registered = mode === 'register';
+      await enterSite(data);
+      if (registered && googleClientId) offerGoogle(googleClientId);
     } catch (failure) {
       error.textContent = failure.message;
       button.disabled = false;
     }
   } });
+  const enterSite = async (data) => {
+    localStorage.setItem('token', data.token);
+    await refreshMe();
+    const back = sessionStorage.getItem('returnTo');
+    sessionStorage.removeItem('returnTo');
+    location.hash = back || '#/ideas';
+  };
+  const google = googleClientId ? h('div', { class: 'stack' }, h('div', { class: 'switch' }, 'או'),
+    googleButton(googleClientId, async (credential) => {
+      error.textContent = '';
+      try {
+        await enterSite(await api('google/login', { method: 'POST', body: { credential } }));
+      } catch (failure) { error.textContent = failure.message; }
+    })) : null;
   const draw = () => {
     const register = mode === 'register';
     const field = (label, hint, attrs) => h('label', null, label, h('input', { required: true, ...attrs }), hint ? h('span', { class: 'hint' }, hint) : null);
@@ -650,6 +721,7 @@ async function loginView() {
       register && phone ? phone.element : null,
       error,
       h('button', { class: 'btn primary' }, register ? 'הרשמו עכשיו' : 'כניסה'),
+      register ? null : google,
       h('div', { class: 'switch' }, register ? 'כבר יש לכם חשבון?' : 'אין לכם חשבון?'),
       h('button', { type: 'button', class: 'btn', onclick: () => { mode = register ? 'login' : 'register'; error.textContent = ''; draw(); } },
         register ? 'התחברות' : 'הרשמה'),
@@ -721,37 +793,84 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('popup')
 window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); });
 setInterval(() => { if (API && state.user && !document.hidden) refreshMe().catch(() => {}); }, 60000);
 
+const LOAD_MS = 30000;
+
+// מנסה שוב ושוב עד חצי דקה לפני שמודיעים על תקלה, כדי שמחשב או אינטרנט איטיים לא יקבלו שגיאה מיד
+async function loadSite() {
+  const end = Date.now() + LOAD_MS;
+  for (;;) {
+    try {
+      const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), end - Date.now()));
+      const [site] = await Promise.race([Promise.all([api('site'), refreshMe()]), timeout]);
+      if (!site.rules) throw new Error('אין כללים');
+      return site;
+    } catch (error) {
+      if (Date.now() + 2000 >= end) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  }
+}
+
+// מחכה שהתמונות ייטענו. תמונה שנכשלה או נחסמה נחשבת גמורה, וגם אחרי חצי דקה ממשיכים, כדי שהאתר לא ייתקע
+function imagesReady() {
+  const loaded = [...document.images].map((img) => img.complete || new Promise((done) => {
+    img.addEventListener('load', done, { once: true });
+    img.addEventListener('error', done, { once: true });
+  }));
+  return Promise.race([Promise.all(loaded), new Promise((done) => setTimeout(done, LOAD_MS))]);
+}
+
 // דף הכניסה נשאר עד שהשרת עונה, ולא רק קובצי האתר. קודם הכללים, ואחריהם ההסכמה
 async function connect() {
   const status = $('entry-status');
   const next = $('entry-next');
   const agree = $('entry-agree');
   const enter = $('entry-ok');
-  const close = () => { sessionStorage.setItem('agreed', '1'); $('entry').hidden = true; };
+  const close = () => { localStorage.setItem('agreed', '1'); $('entry').hidden = true; };
+  const spinner = $('entry-spinner');
+  const title = $('entry-title');
+  // הכללים מוצגים רק בפעם הראשונה. מי שכבר אישר רואה רק מסך טעינה קצר
+  const known = !!localStorage.getItem('agreed');
+  spinner.hidden = false;
+  title.hidden = true;
+  next.hidden = true;
+  let site = {};
   let rules = [];
-  next.textContent = 'הבא';
-  next.disabled = true;
-  status.textContent = 'טוען מהשרת...';
+  status.textContent = 'טוען...';
+  const images = imagesReady();
   try {
     if (API) {
-      [{ rules }] = await Promise.all([api('site'), refreshMe()]);
-      if (!rules) throw new Error('אין כללים');
+      site = await loadSite();
+      rules = site.rules;
+      state.googleClientId = site.googleClientId;
     }
   } catch {
-    status.textContent = `אין תשובה מהשרת. בנטפרי צריך לבקש לפתוח גם את הכתובת ${new URL(API).host}`;
+    spinner.hidden = true;
+    status.textContent = `האתר לא נטען. בדקו את החיבור לאינטרנט ונסו שוב. בנטפרי צריך לבקש לפתוח גם את הכתובת ${new URL(API).host}`;
     next.textContent = 'ניסיון נוסף';
-    next.disabled = false;
+    next.hidden = false;
     next.onclick = connect;
     return;
   }
+  // האתר לא נחשף לפני שהתמונות שלו נטענו
+  await images;
   render();
-  if (sessionStorage.getItem('agreed')) { close(); return; }
+  const remember = () => api('agree', { method: 'POST' }).catch(() => {});
+  if (known || site.agreed || state.user) {
+    close();
+    if (!site.agreed) remember();
+    return;
+  }
+  spinner.hidden = true;
+  title.hidden = false;
   status.textContent = '';
+  next.textContent = 'הבא';
+  next.hidden = false;
   $('entry-rules').replaceChildren(rulesList(rules));
   next.disabled = false;
   next.onclick = () => { $('entry-step1').hidden = true; $('entry-step2').hidden = false; };
   agree.onclick = () => { agree.setAttribute('aria-pressed', 'true'); enter.disabled = false; };
-  enter.onclick = close;
+  enter.onclick = () => { close(); remember(); };
 }
 
 window.addEventListener('DOMContentLoaded', () => {

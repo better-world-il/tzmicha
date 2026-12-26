@@ -206,6 +206,8 @@ form.stack.dialog-part { border-top: 1px solid var(--line); margin-top: 12px; pa
 .entry-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
 #entry-agree[aria-pressed=true] { background: var(--blue-soft); border-color: var(--blue); color: var(--blue); }
 #entry-agree[aria-pressed=true]::before { content: '✓'; }
+.google { display: flex; justify-content: center; min-height: 44px; }
+#entry-spinner { display: block; margin: 12px auto; }
 #entry-rules ol { text-align: right; max-height: 45vh; overflow-y: auto; }
 .rules summary { cursor: pointer; font-weight: 700; }
 .held-image { max-width: 100%; max-height: 320px; }

@@ -1,9 +1,11 @@
 # בית היוצר: איך מעלים לאוויר
 
+**התחברות עם גוגל (אופציונלי):** ב-Google Cloud יוצרים "מזהה לקוח OAuth" מסוג אפליקציית אינטרנט, עם המקור `https://better-world-il.github.io`, ושמים אותו ב-`GOOGLE_CLIENT_ID` בקובץ `worker/wrangler.toml`.
+
 שני חלקים, שניהם בחינם:
 
 - **השרת והנתונים** ב-Cloudflare (הקובץ `worker/worker.js`).
-- **האתר** ב-GitHub Pages (הקבצים `index.html`, `app.js`, `editor.js`, `admin.js`, `config.js`, `style.css`, `logo.png`, `logo-full.png`).
+- **האתר** ב-GitHub Pages (הקבצים `index.html`, `app.js`, `editor.js`, `admin.js`, `config.js`, `style.css`, `logo.png`, `logo-full.png`, `loading.gif`).
 
 שמות הכפתורים בדשבורדים משתנים מדי פעם. אם משהו לא נמצא, מחפשים שם דומה.
 
@@ -33,7 +35,7 @@ apiUrl: 'https://tzmicha.השם-שלך.workers.dev',
 ## שלב 3: האתר ב-GitHub
 
 1. ב-https://github.com לוחצים `New repository`, שם למשל `tzmicha`, בוחרים `Public`, ולוחצים `Create repository`.
-2. לוחצים `uploading an existing file`, גוררים את `index.html`, `app.js`, `editor.js`, `admin.js`, `config.js`, `style.css`, `logo.png`, `logo-full.png`, ולוחצים `Commit changes`.
+2. לוחצים `uploading an existing file`, גוררים את `index.html`, `app.js`, `editor.js`, `admin.js`, `config.js`, `style.css`, `logo.png`, `logo-full.png`, `loading.gif`, ולוחצים `Commit changes`.
 3. נכנסים ל-`Settings` ואז `Pages`. תחת `Branch` בוחרים `main` ו-`/ (root)` ולוחצים `Save`.
 4. אחרי דקה או שתיים מופיעה שם הכתובת של האתר: `https://השם-שלך.github.io/tzmicha/`
 
