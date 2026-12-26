@@ -17,15 +17,23 @@ let chatTimer = null;
 // כתובות נקיות: .../tzmicha/users ולא .../#/users. בקוד ממשיכים לכתוב '#/users', וכאן מתרגמים
 const BASE = new URL(document.baseURI).pathname;
 // הדף הנוכחי, למשל 'users' או 'ideas?sort=likes'
-const route = () => (location.pathname.startsWith(BASE) ? location.pathname.slice(BASE.length).replace(/^index\.html$/, '') : '') + location.search;
+const route = () => (location.pathname.startsWith(BASE) ? location.pathname.slice(BASE.length).replace(/^index\.html$/, '') : '') + (history.state && history.state.q ? `?${history.state.q}` : '');
 const cleanUrl = (hash) => BASE + (hash.slice(2) === 'ideas' ? '' : hash.slice(2));
+// בכתובת מופיע רק שם הדף. הסינון והמיון נשמרים בהיסטוריה של הדפדפן
+function place(method, hash) {
+  const [path, q = ''] = hash.slice(2).split('?');
+  history[method]({ q }, '', cleanUrl(`#/${path}`));
+}
 function navigate(hash) {
-  history.pushState(null, '', cleanUrl(hash));
+  place('pushState', hash);
   window.scrollTo(0, 0);
   setTimeout(render);
 }
-// קישור ישן עם # ממשיך לעבוד, והכתובת מתנקה
-const fromOldLink = () => { if (location.hash.startsWith('#/')) history.replaceState(null, '', cleanUrl(location.hash)); };
+// קישור ישן עם # או עם ? ממשיך לעבוד, והכתובת מתנקה
+const fromOldLink = () => {
+  if (location.hash.startsWith('#/')) place('replaceState', location.hash);
+  else if (location.search) place('replaceState', `#/${location.pathname.slice(BASE.length)}${location.search}`);
+};
 fromOldLink();
 
 function h(tag, attrs, ...children) {
@@ -346,7 +354,7 @@ async function topicView(id) {
   const { topic, replies, developments, idea } = data;
   // מתקן את הכתובת לפי הנושא שנטען, למשל אחרי שמשנים את המספר ביד
   if (route().split(/[/?]/)[1] === String(id)) {
-    history.replaceState(null, '', cleanUrl(topicHref(id, topic.title)));
+    history.replaceState(history.state, '', cleanUrl(topicHref(id, topic.title)));
     document.title = `${topic.title} · ${CONFIG.name}`;
   }
   const mine = (author) => state.user && (state.user.username === author || isStaff());
