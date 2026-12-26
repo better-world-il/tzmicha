@@ -936,12 +936,15 @@ async function rulesView() {
 
 /* ---------- ניתוב ---------- */
 
+// כותרות הדפים, כמו בקבצים ש-make-pages.cjs יוצר
+const PAGE_TITLES = { "": "בית היוצר - פורום רעיונות לתוכנות", dev: "פיתוחים שפותחו · בית היוצר", rules: "חוקי הפורום · בית היוצר", users: "משתמשים · בית היוצר", login: "כניסה והרשמה · בית היוצר" };
+
 async function render() {
   const current = ++renderId;
   clearInterval(chatTimer);
   clearInterval(viewersTimer);
   $('popup').hidden = true;
-  document.title = CONFIG.name;
+  document.title = PAGE_TITLES[route().split(/[/?]/)[0]] || CONFIG.name;
   drawSidebars();
   const view = $('view');
   if (!API) {
