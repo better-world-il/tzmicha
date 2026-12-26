@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <base href="/tzmicha/">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <title>בית היוצר</title>
+  <link rel="icon" href="logo.png" type="image/png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="entry" role="dialog" aria-modal="true" aria-labelledby="entry-title">
+    <div class="entry-card">
+      <img src="logo-full.png" alt="בית היוצר" width="140" height="154">
+      <div id="entry-step1">
+        <img id="entry-spinner" src="loading.gif" alt="" width="110" height="110">
+        <h1 id="entry-title" hidden>כללי הפורום</h1>
+        <p id="entry-status" class="hint" role="status">טוען...</p>
+        <div id="entry-rules"></div>
+        <button type="button" class="btn primary" id="entry-next" hidden>הבא</button>
+      </div>
+      <div id="entry-step2" hidden>
+        <h1>לפני שנכנסים</h1>
+        <p>האם אתם מסכימים לשמור על כללי הפורום?</p>
+        <div class="entry-actions">
+          <button type="button" class="btn" id="entry-agree" aria-pressed="false">כן, אני מסכים</button>
+          <button type="button" class="btn primary" id="entry-ok" disabled>הבא</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="layout">
+    <nav class="side side-main" id="nav"></nav>
+    <main>
+      <header class="brand">
+        <a href="./">
+          <img src="logo.png" alt="" width="64" height="64">
+          <span><b id="forum-name"></b><small id="forum-slogan"></small></span>
+        </a>
+      </header>
+      <div id="notices"></div>
+      <div id="view"></div>
+    </main>
+    <aside class="side side-user" id="userbar"></aside>
+  </div>
+  <div id="popup" hidden></div>
+  <div id="toast" role="status" hidden></div>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+  <script src="editor.js"></script>
+  <script src="admin.js"></script>
+</body>
+</html>

@@ -14,6 +14,20 @@ let chatTimer = null;
 /* ---------- עזרים ---------- */
 
 // בונה אלמנט. טקסט תמיד נכנס כטקסט ולא כ-HTML, כדי שאי אפשר יהיה להזריק קוד.
+// כתובות נקיות: .../tzmicha/users ולא .../#/users. בקוד ממשיכים לכתוב '#/users', וכאן מתרגמים
+const BASE = new URL(document.baseURI).pathname;
+// הדף הנוכחי, למשל 'users' או 'ideas?sort=likes'
+const route = () => (location.pathname.startsWith(BASE) ? location.pathname.slice(BASE.length).replace(/^index\.html$/, '') : '') + location.search;
+const cleanUrl = (hash) => BASE + (hash.slice(2) === 'ideas' ? '' : hash.slice(2));
+function navigate(hash) {
+  history.pushState(null, '', cleanUrl(hash));
+  window.scrollTo(0, 0);
+  setTimeout(render);
+}
+// קישור ישן עם # ממשיך לעבוד, והכתובת מתנקה
+const fromOldLink = () => { if (location.hash.startsWith('#/')) history.replaceState(null, '', cleanUrl(location.hash)); };
+fromOldLink();
+
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs || {})) {
@@ -21,6 +35,7 @@ function h(tag, attrs, ...children) {
     if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
     else if (key === 'class') el.className = value;
     else if (key === 'value') el.value = value;
+    else if (key === 'href' && String(value).startsWith('#/')) el.setAttribute('href', cleanUrl(value));
     else el.setAttribute(key, value === true ? '' : value);
   }
   el.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
@@ -114,8 +129,8 @@ const heldNotice = () => openDialog('נשלח לבדיקה', h('p', null, 'הה�
 function requireLogin() {
   if (state.user) return true;
   toast('צריך להתחבר קודם');
-  sessionStorage.setItem('returnTo', location.hash);
-  location.hash = '#/login';
+  sessionStorage.setItem('returnTo', `#/${route()}`);
+  navigate('#/login');
   return false;
 }
 
@@ -142,7 +157,7 @@ function item(iconName, label, { href, onclick, badge, active, target } = {}) {
 }
 
 function drawSidebars() {
-  const page = location.hash.slice(2).split(/[/?]/)[0] || 'ideas';
+  const page = route().split(/[/?]/)[0] || 'ideas';
   $('nav').replaceChildren(
     item('bulb', 'רעיונות', { href: '#/ideas', active: page === 'ideas' }),
     item('code', 'פיתוחים שפותחו', { href: '#/dev', active: page === 'dev' }),
@@ -197,7 +212,7 @@ async function logout() {
   Object.assign(state, { user: null, notifications: 0, messages: 0, warnings: [], openReports: 0, openPending: 0 });
   drawSidebars();
   drawNotices();
-  location.hash = '#/ideas';
+  navigate('#/ideas');
   render();
 }
 
@@ -289,7 +304,7 @@ async function listView(path, params) {
   const type = { ideas: 'idea', dev: 'dev' }[path] || '';
   const filters = Object.fromEntries(params);
   const page = Number(filters.page) || 0;
-  const apply = (changes) => { location.hash = hashFor(path, { ...filters, page: '', ...changes }); };
+  const apply = (changes) => { navigate(hashFor(path, { ...filters, page: '', ...changes })); };
   const [data, site] = await Promise.all([
     api(`topics?${new URLSearchParams({ ...filters, type, sort: filters.sort || (path === 'dev' ? 'new' : 'active') })}`),
     path === 'search' ? null : api('site'),
@@ -330,8 +345,8 @@ async function topicView(id) {
   sessionStorage.setItem(seen, '1');
   const { topic, replies, developments, idea } = data;
   // מתקן את הכתובת לפי הנושא שנטען, למשל אחרי שמשנים את המספר ביד
-  if (location.hash.slice(2).split(/[/?]/)[1] === String(id)) {
-    history.replaceState(null, '', topicHref(id, topic.title));
+  if (route().split(/[/?]/)[1] === String(id)) {
+    history.replaceState(null, '', cleanUrl(topicHref(id, topic.title)));
     document.title = `${topic.title} · ${CONFIG.name}`;
   }
   const mine = (author) => state.user && (state.user.username === author || isStaff());
@@ -410,7 +425,7 @@ async function topicView(id) {
         topic.type === 'idea' ? h('a', { class: 'btn', href: `#/new?type=dev&idea=${topic.id}` }, 'פיתחתי את זה') : null,
         state.user && (state.user.username === topic.author || state.user.isAdmin) ? h('a', { class: 'btn link', href: `#/edit/${topic.id}` }, 'עריכה') : null,
         report('topic', topic.id, topic.author),
-        mine(topic.author) ? remove(`topics/${topic.id}`, 'למחוק את הנושא?', () => { location.hash = topic.type === 'dev' ? '#/dev' : '#/ideas'; }) : null))),
+        mine(topic.author) ? remove(`topics/${topic.id}`, 'למחוק את הנושא?', () => { navigate(topic.type === 'dev' ? '#/dev' : '#/ideas'); }) : null))),
     h('h2', null, `תגובות (${replies.length})`),
     replies.map((r) => h('article', { class: 'post' }, avatar(r.author), h('div', { class: 'content' },
       h('div', { class: 'meta' }, userLink(r.author), h('span', null, ago(r.createdAt)),
@@ -466,7 +481,7 @@ async function editorView(params, editId) {
           const sent = await api(old ? `topics/${editId}` : 'topics', { method: old ? 'PUT' : 'POST', body: { ...values(form), type } });
           if (!old) localStorage.removeItem(draftKey);
           // נושא חדש שממתין לאישור עוד לא קיים, ולכן חוזרים לרשימה
-          location.hash = sent.id ? `#/topic/${sent.id}` : type === 'dev' ? '#/dev' : '#/ideas';
+          navigate(sent.id ? `#/topic/${sent.id}` : type === 'dev' ? '#/dev' : '#/ideas');
           if (sent.pending) heldNotice();
         } catch (failure) {
           error.textContent = failure.message;
@@ -484,7 +499,7 @@ async function editorView(params, editId) {
       h('button', { type: 'button', class: 'btn', onclick: () => {
         if (!confirm(old ? 'לבטל את השינויים?' : 'לבטל ולמחוק את הטיוטה?')) return;
         if (!old) localStorage.removeItem(draftKey);
-        location.hash = old ? `#/topic/${editId}` : type === 'dev' ? '#/dev' : '#/ideas';
+        navigate(old ? `#/topic/${editId}` : type === 'dev' ? '#/dev' : '#/ideas');
       } }, 'ביטול'),
       h('button', { class: 'btn primary send-button', onclick: (e) => e.currentTarget.form.classList.remove('collapsed') }, old ? 'שמירה' : 'שליחה')),
     error,
@@ -521,7 +536,7 @@ async function userView(name, params) {
     api(`topics?user=${encodeURIComponent(name)}&sort=new&page=${page}`),
   ]);
   const other = state.user && state.user.username !== user.username;
-  const go = (n) => { location.hash = hashFor(`user/${encodeURIComponent(name)}`, { page: n || '' }); };
+  const go = (n) => { navigate(hashFor(`user/${encodeURIComponent(name)}`, { page: n || '' })); };
   return [
     h('div', { class: 'post' }, avatar(user.username), h('div', { class: 'content' },
       h('h1', null, user.username),
@@ -626,7 +641,7 @@ function linkGoogle(clientId) {
         dialog.close();
         toast('חשבון הגוגל שויך. מעכשיו אפשר להתחבר איתו');
         await refreshMe();
-        if (location.hash.startsWith('#/user/')) render();
+        if (route().startsWith('user/')) render();
       } catch (failure) { error.textContent = failure.message; }
     }), error);
 }
@@ -699,7 +714,7 @@ async function loginView() {
     await refreshMe();
     const back = sessionStorage.getItem('returnTo');
     sessionStorage.removeItem('returnTo');
-    location.hash = back || '#/ideas';
+    navigate(back || '#/ideas');
   };
   const google = googleClientId ? h('div', { class: 'stack' }, h('div', { class: 'switch' }, 'או'),
     googleButton(googleClientId, async (credential) => {
@@ -751,9 +766,7 @@ async function render() {
     view.replaceChildren(h('div', { class: 'box' }, h('b', null, 'האתר עוד לא מחובר לשרת. '), 'צריך להדביק את כתובת ה-Worker בקובץ config.js.'));
     return;
   }
-  const [rawPath, query] = location.hash.slice(2).split('?');
-  // דף הבית בלי הסיומת #/ideas, כדי שהכתובת תהיה נקייה
-  if (rawPath === 'ideas' && !query) history.replaceState(null, '', location.pathname + location.search);
+  const [rawPath, query] = route().split('?');
   const params = new URLSearchParams(query);
   try {
     const [page = 'ideas', arg = ''] = rawPath.split('/').map(decodeURIComponent);
@@ -792,7 +805,17 @@ document.addEventListener('click', (e) => {
   if (!popup.hidden && !popup.contains(e.target) && !$('userbar').contains(e.target)) popup.hidden = true;
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('popup').hidden = true; });
-window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); });
+window.addEventListener('hashchange', () => { fromOldLink(); window.scrollTo(0, 0); render(); });
+// כפתורי אחורה וקדימה של הדפדפן
+window.addEventListener('popstate', () => { if (!location.hash) render(); });
+// לחיצה על קישור פנימי מחליפה דף בלי לטעון את האתר מחדש
+document.addEventListener('click', (e) => {
+  const a = e.target.closest && e.target.closest('a[href]');
+  if (!a || e.defaultPrevented || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || a.target) return;
+  if (a.origin !== location.origin || !a.pathname.startsWith(BASE) || /\.\w+$/.test(a.pathname)) return;
+  e.preventDefault();
+  navigate(a.hash.startsWith('#/') ? a.hash : `#/${a.pathname.slice(BASE.length)}${a.search}`);
+});
 setInterval(() => { if (API && state.user && !document.hidden) refreshMe().catch(() => {}); }, 60000);
 
 const LOAD_MS = 30000;

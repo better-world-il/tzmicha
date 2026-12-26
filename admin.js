@@ -213,10 +213,10 @@ async function adminUsersTab(params) {
   const search = params.get('q') || '';
   const page = Number(params.get('page')) || 0;
   const data = await api(`admin/users?q=${encodeURIComponent(search)}&page=${page}`);
-  const go = (n) => { location.hash = hashFor('admin/users', { q: search, page: n || '' }); };
+  const go = (n) => { navigate(hashFor('admin/users', { q: search, page: n || '' })); };
   const status = (u) => (u.blocked ? `חסום ${u.blockedUntil ? `עד ${dateTime(u.blockedUntil)}` : 'ללא הגבלה'}${u.blockReason ? ` (${u.blockReason})` : ''}` : 'פעיל');
   return [
-    h('form', { class: 'toolbar', role: 'search', onsubmit: (e) => { e.preventDefault(); location.hash = hashFor('admin/users', { q: e.target.q.value.trim() }); } },
+    h('form', { class: 'toolbar', role: 'search', onsubmit: (e) => { e.preventDefault(); navigate(hashFor('admin/users', { q: e.target.q.value.trim() })); } },
       h('input', { type: 'search', name: 'q', value: search, placeholder: 'חיפוש לפי שם', 'aria-label': 'חיפוש משתמש', style: 'flex:1' }),
       h('button', { class: 'btn' }, 'חפש')),
     data.users.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
@@ -251,7 +251,7 @@ async function adminImagesTab(params) {
   const data = await api(`admin/images?page=${page}`);
   const mb = (bytes) => Math.round(bytes / 1048576 * 10) / 10;
   if (!data.images.length) return [h('div', { class: 'empty' }, 'עדיין לא הועלו תמונות')];
-  const go = (n) => { location.hash = hashFor('admin/images', { page: n || '' }); };
+  const go = (n) => { navigate(hashFor('admin/images', { page: n || '' })); };
   return [
     h('p', { class: 'hint' }, `אחסון תמונות: ${mb(data.used)} מתוך ${mb(data.limit)}MB`),
     h('div', { class: 'gallery' }, data.images.map((image) => h('figure', null,
