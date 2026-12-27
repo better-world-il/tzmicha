@@ -68,6 +68,8 @@ const ICONS = {
   login: 'M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3',
   reply: 'M9 17l-5-5 5-5M4 12h11a5 5 0 0 1 5 5v2',
   shield: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',
+  bookmark: 'M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z',
+  trophy: 'M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0zM7 6H4v1a3 3 0 0 0 3 3M17 6h3v1a3 3 0 0 1-3 3',
   logout: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
 };
 
@@ -126,6 +128,7 @@ async function api(path, { method = 'GET', body } = {}) {
   }
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
+    if (response.status === 503 && data.closed) showClosed(data);
     if (response.status === 401 && token && path !== 'login') { localStorage.removeItem('token'); state.user = null; drawSidebars(); }
     throw new Error(data.error || 'שגיאה בשרת');
   }
@@ -162,6 +165,111 @@ async function passwordKey(username, password) {
 const slug = (title) => String(title || '').replace(/["'׳״]/g, '').replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').slice(0, 80).replace(/^-|-$/g, '');
 const topicHref = (id, title) => `#/topic/${id}${slug(title) ? `/${slug(title)}` : ''}`;
 
+/* ---------- מה שנשמר בדפדפן ---------- */
+
+const stored = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
+const keep = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+
+// מצב לילה וגודל האותיות
+const FONT_SCALES = [0.9, 1, 1.15, 1.3, 1.45];
+const fontStep = () => { const step = Number(localStorage.getItem('fontStep') ?? 1); return FONT_SCALES[step] ? step : 1; };
+function applyLook() {
+  document.documentElement.classList.toggle('dark', localStorage.getItem('dark') === '1');
+  document.documentElement.style.fontSize = `${15 * FONT_SCALES[fontStep()]}px`;
+}
+applyLook();
+
+function displayTools() {
+  const size = (change, label, text) => h('button', { type: 'button', class: 'item mini', title: label, 'aria-label': label, onclick: () => {
+    localStorage.setItem('fontStep', String(fontStep() + change));
+    applyLook();
+    draw();
+  } }, text);
+  const smaller = size(-1, 'הקטנת האותיות', 'א−');
+  const bigger = size(1, 'הגדלת האותיות', 'א+');
+  const night = h('button', { type: 'button', class: 'item mini', onclick: () => {
+    localStorage.setItem('dark', localStorage.getItem('dark') === '1' ? '0' : '1');
+    applyLook();
+    draw();
+  } });
+  const draw = () => {
+    const dark = localStorage.getItem('dark') === '1';
+    smaller.disabled = fontStep() === 0;
+    bigger.disabled = fontStep() === FONT_SCALES.length - 1;
+    night.textContent = dark ? '☀ מצב יום' : '☾ מצב לילה';
+    night.setAttribute('aria-pressed', String(dark));
+  };
+  draw();
+  return h('div', { class: 'display-tools', role: 'group', 'aria-label': 'תצוגה' }, smaller, bigger, night);
+}
+
+// משתמשים שבחרתם להסתיר. ההודעות שלהם מקופלות, רק בדפדפן הזה
+const isHidden = (name) => stored('hiddenUsers', []).includes(name) && !(state.user && state.user.username === name);
+function toggleHidden(name) {
+  const list = stored('hiddenUsers', []);
+  keep('hiddenUsers', list.includes(name) ? list.filter((n) => n !== name) : [...list, name]);
+}
+function folded(author, text, element) {
+  if (!isHidden(author)) return element;
+  const box = h(element.tagName.toLowerCase(), {
+    class: element.classList.contains('post') ? 'post folded' : 'folded', id: element.getAttribute('id'), 'data-time': element.getAttribute('data-time'),
+  }, h('span', null, text), h('button', { type: 'button', class: 'btn link', onclick: () => box.replaceWith(element) }, 'הצגה'));
+  return box;
+}
+
+// "חדש": פעילות מאז הפעם האחרונה שפתחתם את הנושא, ואם לא פתחתם אותו אז מאז הביקור הקודם באתר
+const VISIT_GAP = 30 * 60000;
+function touchVisit() {
+  const now = Date.now();
+  const visit = stored('visit', null) || { since: now, last: now };
+  // אחרי חצי שעה בלי פעילות זה ביקור חדש
+  if (now - visit.last > VISIT_GAP) visit.since = visit.last;
+  visit.last = now;
+  keep('visit', visit);
+}
+const seenSince = (id) => stored('seenTopics', {})[id] ?? stored('visit', null)?.since ?? Date.now();
+function markSeen(id, time) {
+  const seen = stored('seenTopics', {});
+  seen[id] = Math.max(time, seen[id] || 0);
+  const ids = Object.keys(seen);
+  if (ids.length > 600) ids.sort((a, b) => seen[a] - seen[b]).slice(0, ids.length - 500).forEach((old) => delete seen[old]);
+  keep('seenTopics', seen);
+}
+const newBadge = () => h('span', { class: 'tag new' }, 'חדש');
+// נשמר כל עוד נשארים בנושא, כדי שהסימון לא ייעלם אחרי לייק או תגובה
+let freshTopic = null;
+
+/* ---------- סגור בשבת ובחג ---------- */
+
+let reopenTimer = 0;
+// info ריק = האתר פתוח
+function showClosed(info) {
+  clearTimeout(reopenTimer);
+  const old = $('closed');
+  if (old) old.remove();
+  for (const part of document.querySelectorAll('body > .layout, body > #entry, body > #popup')) part.inert = !!info;
+  document.documentElement.classList.toggle('site-closed', !!info);
+  if (!info) return;
+  document.querySelectorAll('dialog[open]').forEach((dialog) => dialog.close());
+  const title = `האתר סגור ${info.reason === 'שבת' ? 'בשבת' : info.reason === 'חג' ? 'בחג' : 'בשבת ובחג'}`;
+  const opens = info.opensAt ? new Date(info.opensAt).toLocaleString('he-IL', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) : '';
+  document.body.append(h('div', { id: 'closed', role: 'alertdialog', 'aria-modal': 'true', 'aria-label': title },
+    h('div', { class: 'entry-card' },
+      h('img', { src: 'logo-full.png', alt: CONFIG.name, width: 140, height: 154 }),
+      h('h1', null, title),
+      opens ? h('p', null, 'הפתיחה: ', h('b', null, opens)) : null,
+      h('p', { class: 'hint' }, 'הדף ייפתח מעצמו כשהאתר יחזור לפעול.'))));
+  const wait = info.opensAt - Date.now();
+  if (wait > 0 && wait < 60000) reopenTimer = setTimeout(checkStatus, wait + 2000);
+}
+
+async function checkStatus() {
+  if (!API) return;
+  // שרת ישן בלי הנתיב הזה, או תקלה רגעית: לא משנים כלום
+  const status = await api('status').catch(() => null);
+  if (status && typeof status.closed === 'boolean') showClosed(status.closed ? status : null);
+}
+
 /* ---------- סרגלי צד ---------- */
 
 function item(iconName, label, { href, onclick, badge, active, target } = {}) {
@@ -178,6 +286,7 @@ function drawSidebars() {
     item('code', 'פיתוחים שפותחו', { href: '#/dev', active: page === 'dev' }),
     item('external', CONFIG.externalForum.title, { href: CONFIG.externalForum.url, target: '_blank' }),
     item('users', 'צפייה במשתמשים', { href: '#/users', active: page === 'users' }),
+    item('trophy', 'טבלת מובילים', { href: '#/leaders', active: page === 'leaders' }),
     item('rules', 'חוקי הפורום', { href: '#/rules', active: page === 'rules' }),
     ...(isStaff() ? [item('shield', 'ניהול', { href: '#/admin', active: page === 'admin', badge: state.openReports + state.openPending })] : []),
   );
@@ -185,13 +294,14 @@ function drawSidebars() {
   $('userbar').replaceChildren(...(name ? [
     item(avatar(name, true), name, { href: `#/user/${encodeURIComponent(name)}` }),
     item('search', 'חיפוש', { href: '#/search', active: page === 'search' }),
+    item('bookmark', 'האזור שלי', { href: '#/my', active: page === 'my' }),
     item('bell', 'התראות', { onclick: toggleNotifications, badge: state.notifications }),
     item('chat', 'צ\'אטים', { href: '#/chats', badge: state.messages, active: page === 'chats' || page === 'chat' }),
     item('logout', 'יציאה', { onclick: logout }),
   ] : [
     item('login', 'כניסה / הרשמה', { href: '#/login', active: page === 'login' }),
     item('search', 'חיפוש', { href: '#/search', active: page === 'search' }),
-  ]));
+  ]), displayTools());
 }
 
 async function refreshMe() {
@@ -233,7 +343,8 @@ async function logout() {
 
 /* ---------- התראות ---------- */
 
-const NOTE_TEXT = { like: 'עשה לייק לנושא:', reply: 'פרסם תגובה ל:', mention: 'תייג אותך בנושא:', dev: 'פיתח תוכנה לרעיון שאהבת:', approved: 'אישר את ההודעה שלך בנושא:' };
+const NOTE_TEXT = { like: 'עשה לייק לנושא:', reply: 'פרסם תגובה ל:', mention: 'תייג אותך בנושא:', dev: 'פיתח תוכנה לרעיון שאהבת:', approved: 'אישר את ההודעה שלך בנושא:',
+  claim: 'עובדים על הרעיון שלך:', solved: 'סימנו את התגובה שלך כתשובה שעזרה בנושא:' };
 
 function noteRow(note) {
   return h('a', {
@@ -301,13 +412,44 @@ function topicRow(topic) {
     avatar(topic.author),
     h('div', { class: 'title' },
       h('h3', null, topic.pinned ? h('span', { class: 'tag pinned' }, 'נעוץ') : null, topic.locked ? h('span', { class: 'tag t4' }, 'נעול') : null,
+        topic.lastActivity > seenSince(topic.id) ? newBadge() : null,
         tagBadge(topic.tag), topic.developments ? h('span', { class: 'tag done' }, 'פותח') : null,
+        topic.claims > 0 && !topic.developments ? h('span', { class: 'tag working' }, 'בפיתוח') : null,
         h('a', { href: topicHref(topic.id, topic.title) }, topic.title)),
       h('div', { class: 'meta' }, userLink(topic.author), h('span', null, ago(topic.createdAt)), topic.type === 'dev' ? h('span', null, 'פיתוח') : null)),
     likeButton, stat(topic.replies, 'תגובות'), stat(topic.views, 'צפיות'),
     h('div', { class: 'preview' }, topic.lastReplyBy
-      ? [h('b', null, `${topic.lastReplyBy}: `), plainText(topic.lastReply)] : 'אין תגובות'));
+      ? isHidden(topic.lastReplyBy) ? 'תגובה מוסתרת' : [h('b', null, `${topic.lastReplyBy}: `), plainText(topic.lastReply)] : 'אין תגובות'));
 }
+
+// שורה ברשימות. נושא של משתמש מוסתר מקופל
+const listRow = (topic) => folded(topic.author, `נושא של ${topic.author} מוסתר`, topicRow(topic));
+
+// שורת מונה, קיצורי דרך ורעיון השבוע בראש דף הרעיונות
+function ideaExtras(highlights, waiting) {
+  const stats = highlights && highlights.stats;
+  const week = highlights && highlights.weekIdea;
+  return [
+    h('div', { class: 'quick' },
+      stats ? h('span', { class: 'hint' }, `${stats.ideas} רעיונות · ${stats.developments} פיתוחים · ${stats.members} חברים`) : null,
+      h('span', { class: 'spacer' }),
+      h('a', { class: `btn link${waiting ? ' active' : ''}`, href: waiting ? '#/ideas' : '#/ideas?waiting=1', 'aria-current': waiting ? 'true' : null }, 'מחכים לגואל'),
+      h('button', { type: 'button', class: 'btn link', onclick: (e) => act(e.currentTarget, async () => {
+        const found = await api('random');
+        if (found.id) navigate(topicHref(found.id, found.title));
+        else toast('עדיין אין רעיונות');
+      }) }, 'רעיון אקראי'),
+      h('a', { class: 'btn link', href: '#/leaders' }, 'טבלת מובילים')),
+    week && !isHidden(week.author) ? h('div', { class: 'box week' }, h('b', null, '💡 רעיון השבוע: '),
+      h('a', { href: topicHref(week.id, week.title) }, week.title),
+      h('span', { class: 'hint' }, `${week.author ? ` · ${week.author}` : ''} · ${week.likes || 0} לייקים`)) : null,
+    waiting ? h('p', { class: 'hint' }, 'רעיונות מלפני יותר משבועיים שעוד לא פותחו, ואף אחד עדיין לא עובד עליהם.') : null,
+  ];
+}
+
+const pager = (page, more, go) => h('div', { class: 'actions' },
+  page > 0 ? h('button', { type: 'button', class: 'btn', onclick: () => go(page - 1) }, 'לעמוד הקודם') : null,
+  more ? h('button', { type: 'button', class: 'btn', onclick: () => go(page + 1) }, 'לעמוד הבא') : null);
 
 function hashFor(path, params) {
   const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString();
@@ -320,9 +462,10 @@ async function listView(path, params) {
   const filters = Object.fromEntries(params);
   const page = Number(filters.page) || 0;
   const apply = (changes) => { navigate(hashFor(path, { ...filters, page: '', ...changes })); };
-  const [data, site] = await Promise.all([
+  const [data, site, highlights] = await Promise.all([
     api(`topics?${new URLSearchParams({ ...filters, type, sort: filters.sort || (path === 'dev' ? 'new' : 'active') })}`),
     path === 'search' ? null : api('site'),
+    path === 'ideas' && !page ? api('highlights').catch(() => null) : null,
   ]);
 
   const select = (label, key, options, fallback = '') => h('label', null, label,
@@ -330,7 +473,7 @@ async function listView(path, params) {
       options.map(([value, text]) => h('option', { value }, text))));
 
   const toolbar = h('div', { class: 'toolbar' },
-    select('מיון', 'sort', [['active', 'פעילות אחרונה'], ['likes', 'הכי אהובים'], ['new', 'החדשים']], path === 'dev' ? 'new' : 'active'),
+    select('מיון', 'sort', [['active', 'פעילות אחרונה'], ['hot', 'חם עכשיו'], ['likes', 'הכי אהובים'], ['new', 'החדשים']], path === 'dev' ? 'new' : 'active'),
     select('סוג', 'tag', [['', 'הכל'], ...TAGS.map((t) => [t, t])]),
     path === 'ideas' ? select('מצב', 'open', [['', 'כל הרעיונות'], ['1', 'עוד לא פותחו']]) : null,
     h('span', { class: 'spacer' }),
@@ -344,15 +487,79 @@ async function listView(path, params) {
     h('h1', null, { ideas: 'רעיונות לתוכנות', dev: 'פיתוחים שפותחו', search: 'חיפוש' }[path]),
     searchForm,
     site ? h('details', { class: 'box rules' }, h('summary', null, 'כללי הפורום'), rulesList(site.rules)) : null,
+    path === 'ideas' ? ideaExtras(highlights, filters.waiting === '1') : null,
     toolbar,
-    data.topics.length ? data.topics.map(topicRow) : h('div', { class: 'empty' }, path === 'search' ? 'לא נמצאו נושאים' : 'עדיין אין כאן נושאים. אתה יכול להיות הראשון'),
-    h('div', { class: 'actions' },
-      page > 0 ? h('button', { type: 'button', class: 'btn', onclick: () => apply({ page: String(page - 1 || '') }) }, 'לעמוד הקודם') : null,
-      data.more ? h('button', { type: 'button', class: 'btn', onclick: () => apply({ page: String(page + 1) }) }, 'לעמוד הבא') : null),
+    data.topics.length ? data.topics.map(listRow) : h('div', { class: 'empty' }, path === 'search' ? 'לא נמצאו נושאים'
+      : filters.waiting ? 'אין כרגע רעיונות שמחכים' : 'עדיין אין כאן נושאים. אתה יכול להיות הראשון'),
+    pager(page, data.more, (n) => apply({ page: String(n || '') })),
+  ];
+}
+
+/* ---------- האזור שלי ומובילים ---------- */
+
+const MY_TABS = [
+  ['mine', 'הנושאים שלי', 'עדיין לא פתחתם נושאים'],
+  ['saved', 'שמורים', 'עדיין לא שמרתם נושאים. כפתור "שמירה" נמצא בראש כל נושא'],
+  ['followed', 'במעקב', 'עדיין אין נושאים במעקב. כפתור "מעקב" נמצא בראש כל נושא'],
+];
+
+async function myView(tab, params) {
+  if (!requireLogin()) return [];
+  const [name, , empty] = MY_TABS.find(([key]) => key === tab) || MY_TABS[0];
+  const page = Number(params.get('page')) || 0;
+  const href = (key) => (key === 'mine' ? '#/my' : `#/my/${key}`);
+  const data = await api(`topics?${name}=1&sort=${name === 'mine' ? 'new' : 'active'}&page=${page}`);
+  return [
+    h('h1', null, 'האזור שלי'),
+    h('nav', { class: 'admin-tabs' }, MY_TABS.map(([key, label]) => h('a', { href: href(key), class: key === name ? 'active' : null }, label))),
+    data.topics.length ? data.topics.map(listRow) : h('div', { class: 'empty' }, empty),
+    pager(page, data.more, (n) => { navigate(hashFor(href(name).slice(2), { page: n || '' })); }),
+  ];
+}
+
+async function leadersView() {
+  const { leaders = [] } = await api('leaders');
+  return [
+    h('h1', null, 'טבלת מובילים'),
+    h('p', { class: 'hint' }, 'ב-30 הימים האחרונים. פיתוח שווה 5 נקודות, רעיון 2 ולייק 1.'),
+    leaders.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'table' },
+      h('thead', null, h('tr', null, ['מקום', 'שם', 'רעיונות', 'פיתוחים', 'לייקים', 'נקודות'].map((t) => h('th', null, t)))),
+      h('tbody', null, leaders.map((u, i) => h('tr', null, h('td', null, String(i + 1)), h('td', null, userLink(u.username)),
+        h('td', null, String(u.ideas)), h('td', null, String(u.developments)), h('td', null, String(u.likes)), h('td', null, h('b', null, String(u.points))))))))
+      : h('div', { class: 'empty' }, 'עדיין אין כאן נתונים'),
   ];
 }
 
 /* ---------- עמוד נושא ---------- */
+
+// כפתור שמדליקים ומכבים, והמצב נשמר בשרת
+function toggleButton(topic, action, flag, label, after) {
+  const button = h('button', { type: 'button', onclick: (e) => {
+    if (!requireLogin()) return;
+    act(e.currentTarget, async () => {
+      Object.assign(topic, await api(`topics/${topic.id}/${action}`, { method: 'POST' }));
+      draw();
+      if (after) after();
+    });
+  } });
+  const draw = () => {
+    button.className = `btn${topic[flag] ? ' liked' : ''}`;
+    button.setAttribute('aria-pressed', String(!!topic[flag]));
+    button.textContent = label();
+  };
+  draw();
+  return button;
+}
+
+async function copyLink(topic) {
+  const url = location.origin + cleanUrl(topicHref(topic.id, topic.title));
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('הקישור הועתק');
+  } catch {
+    prompt('העתיקו את הקישור', url);
+  }
+}
 
 async function topicView(id) {
   const seen = `seen:${id}`;
@@ -372,6 +579,41 @@ async function topicView(id) {
     await api(`topics/${topic.id}/${action}`, { method: 'POST', body: { on } });
     await render();
   }) }, label);
+
+  if (!freshTopic || freshTopic.id !== id) freshTopic = { id, since: seenSince(id) };
+  markSeen(id, Math.max(topic.lastActivity || 0, topic.createdAt, ...replies.map((r) => r.createdAt)));
+  const isFresh = (post) => post.createdAt > freshTopic.since && post.author !== state.user?.username;
+
+  // "בפיתוח": מישהו עובד על הרעיון ועוד אין פיתוח
+  const working = h('span', { class: 'tag working' }, 'בפיתוח');
+  const claimers = h('div', { class: 'claimers' });
+  const drawClaims = () => {
+    working.hidden = !(topic.claims > 0 && !developments.length);
+    const names = topic.claimers || [];
+    claimers.hidden = !names.length;
+    claimers.replaceChildren(h('span', { class: 'hint' }, 'עובדים על זה:'),
+      ...names.map((name) => h('a', { href: `#/user/${encodeURIComponent(name)}` }, avatar(name, true), name)));
+  };
+  topic.claimers = data.claimers || topic.claimers || [];
+  drawClaims();
+  const ideaBox = topic.type === 'idea' ? h('div', { class: 'box idea-box' },
+    h('div', { class: 'actions' },
+      topic.needs === undefined ? null : toggleButton(topic, 'need', 'needed', () => `${topic.needed ? '✓ ' : ''}גם אני צריך · ${topic.needs || 0}`),
+      topic.claims === undefined || topic.locked ? null : toggleButton(topic, 'claim', 'claimed', () => (topic.claimed ? '✓ אני על זה' : 'אני על זה'), drawClaims),
+      h('a', { class: 'btn', href: `#/new?type=dev&idea=${topic.id}` }, 'פיתחתי את זה')),
+    claimers) : null;
+
+  // התשובה שעזרה: מסומנת בתגובה עצמה ומוצגת גם למעלה
+  const canSolve = topic.solvedReply !== undefined && !!state.user && (state.user.username === topic.author || isStaff());
+  const solved = replies.find((r) => r.id === topic.solvedReply);
+  const solvedBox = solved ? folded(solved.author, `התשובה שעזרה נכתבה על ידי ${solved.author}, והיא מוסתרת`, h('div', { class: 'box done solved-top' },
+    h('div', { class: 'meta' }, h('b', null, '✓ התשובה שעזרה'), userLink(solved.author),
+      h('button', { type: 'button', class: 'btn link', onclick: () => $(`reply-${solved.id}`)?.scrollIntoView({ block: 'center' }) }, 'מעבר לתגובה')),
+    richText(solved.body))) : null;
+  const solveButton = (reply) => (canSolve ? h('button', { type: 'button', class: 'btn link', onclick: (e) => act(e.currentTarget, async () => {
+    await api(`topics/${topic.id}/solve`, { method: 'POST', body: { replyId: reply.id === topic.solvedReply ? null : reply.id } });
+    await render();
+  }) }, reply.id === topic.solvedReply ? 'ביטול הסימון' : '✓ זו התשובה שעזרה') : null);
 
   const likeButton = h('button', { type: 'button', onclick: (e) => likeTopic(topic, e.currentTarget, drawLike) });
   const drawLike = () => {
@@ -483,33 +725,39 @@ async function topicView(id) {
 
   const parts = [
     h('h1', null, topic.pinned ? h('span', { class: 'tag pinned' }, 'נעוץ') : null, topic.locked ? h('span', { class: 'tag t4' }, 'נעול') : null,
-      tagBadge(topic.tag), developments.length ? h('span', { class: 'tag done' }, 'פותח') : null, topic.title),
-    h('div', { class: 'toolbar' },
+      tagBadge(topic.tag), developments.length ? h('span', { class: 'tag done' }, 'פותח') : null, working, topic.title),
+    h('div', { class: 'toolbar topic-toolbar' },
       isStaff() ? flag('pin', !topic.pinned, topic.pinned ? 'ביטול נעיצה' : 'נעיצה') : null,
       isStaff() ? flag('lock', !topic.locked, topic.locked ? 'פתיחה לתגובות' : 'נעילה') : null,
+      topic.followed === undefined ? null : toggleButton(topic, 'follow', 'followed', () => (topic.followed ? '✓ במעקב' : 'מעקב')),
+      topic.saved === undefined ? null : toggleButton(topic, 'save', 'saved', () => (topic.saved ? '★ נשמר' : '☆ שמירה')),
+      h('button', { type: 'button', class: 'btn', onclick: () => copyLink(topic) }, 'העתקת קישור'),
       h('span', { class: 'spacer' }),
       canReply ? h('button', { type: 'button', class: 'btn primary', onclick: () => openReply() }, 'תגובה') : h('span', { class: 'hint' }, 'הנושא נעול לתגובות')),
     idea ? h('div', { class: 'box' }, 'פותח לפי הרעיון: ', h('a', { href: topicHref(idea.id, idea.title) }, idea.title)) : null,
     developments.length ? h('div', { class: 'box done' }, h('b', null, 'הרעיון הזה פותח!'), developments.map((d) =>
       h('div', null, h('a', { href: topicHref(d.id, d.title) }, d.title), ' · מאת ', userLink(d.author)))) : null,
-    h('article', { class: 'post', 'data-time': topic.createdAt }, avatar(topic.author), h('div', { class: 'content' },
+    folded(topic.author, `הנושא נכתב על ידי ${topic.author}, וההודעה מוסתרת`, h('article', { class: 'post', 'data-time': topic.createdAt }, avatar(topic.author), h('div', { class: 'content' },
       h('div', { class: 'meta' }, userLink(topic.author), h('span', null, ago(topic.createdAt)), h('span', null, `${topic.views} צפיות`),
         topic.updatedAt > topic.createdAt ? h('span', null, 'נערך') : null),
       richText(topic.body),
       topic.link ? h('p', null, h('a', { class: 'btn primary', href: topic.link, target: '_blank', rel: 'noopener noreferrer nofollow' }, 'לתוכנה'),
         h('span', { class: 'hint', dir: 'ltr', style: 'display:block' }, topic.link)) : null,
       h('div', { class: 'actions' }, replyArrow(topic.author), likeButton, dislikeButton,
-        topic.type === 'idea' ? h('a', { class: 'btn', href: `#/new?type=dev&idea=${topic.id}` }, 'פיתחתי את זה') : null,
         state.user && (state.user.username === topic.author || state.user.isAdmin) ? h('a', { class: 'btn link', href: `#/edit/${topic.id}` }, 'עריכה') : null,
         report('topic', topic.id, topic.author),
-        mine(topic.author) ? remove(`topics/${topic.id}`, 'למחוק את הנושא?', () => { navigate(topic.type === 'dev' ? '#/dev' : '#/ideas'); }) : null))),
+        mine(topic.author) ? remove(`topics/${topic.id}`, 'למחוק את הנושא?', () => { navigate(topic.type === 'dev' ? '#/dev' : '#/ideas'); }) : null)))),
+    ideaBox,
+    solvedBox,
     h('h2', null, `תגובות (${replies.length})`),
-    replies.map((r) => h('article', { class: 'post', 'data-time': r.createdAt }, avatar(r.author), h('div', { class: 'content' },
+    replies.map((r) => folded(r.author, `תגובה של ${r.author} מוסתרת`, h('article', { class: `post${r.id === topic.solvedReply ? ' solved' : ''}`, id: `reply-${r.id}`, 'data-time': r.createdAt }, avatar(r.author), h('div', { class: 'content' },
       h('div', { class: 'meta' }, userLink(r.author), h('span', null, ago(r.createdAt)),
+        isFresh(r) ? newBadge() : null,
+        r.id === topic.solvedReply ? h('span', { class: 'tag done' }, '✓ התשובה שעזרה') : null,
         mine(r.author) ? remove(`replies/${r.id}`, 'למחוק את התגובה?', render) : null,
         report('reply', r.id, r.author)),
       richText(r.body),
-      h('div', { class: 'actions' }, replyArrow(r.author), replyLike(r))))),
+      h('div', { class: 'actions' }, solveButton(r), replyArrow(r.author), replyLike(r)))))),
     composer,
   ];
   return [h('div', { class: 'topic-layout' }, h('div', { class: 'topic-posts' }, parts.flat().filter(Boolean)), timeline(viewers))];
@@ -578,6 +826,26 @@ async function editorView(params, editId) {
       ...found.map((i) => h('option', { value: i.id }, `${i.title} (${i.likes} לייקים)`)));
   }));
 
+  // בזמן כתיבת כותרת של רעיון חדש מוצגים רעיונות דומים שכבר קיימים
+  const similar = !old && type === 'idea' ? h('div', { class: 'box similar', hidden: true, 'aria-live': 'polite' }) : null;
+  let similarTimer = 0;
+  let typed = '';
+  const findSimilar = (value) => {
+    if (!similar) return;
+    typed = value.trim();
+    clearTimeout(similarTimer);
+    if (typed.length < 4) { similar.hidden = true; return; }
+    const asked = typed;
+    similarTimer = setTimeout(async () => {
+      const found = (await api(`similar?q=${encodeURIComponent(asked)}`).catch(() => null))?.topics || [];
+      if (asked !== typed) return;
+      similar.hidden = !found.length;
+      similar.replaceChildren(h('b', null, 'אולי הרעיון כבר הוצע?'), h('ul', null, found.map((t) => h('li', null,
+        h('a', { href: topicHref(t.id, t.title), target: '_blank' }, t.title), h('span', { class: 'hint' }, ` · ${t.likes || 0} לייקים`)))));
+    }, 400);
+  };
+  findSimilar(draft.title || '');
+
   const values = (form) => Object.fromEntries(new FormData(form));
   const error = h('div', { class: 'error', role: 'alert' });
 
@@ -606,7 +874,7 @@ async function editorView(params, editId) {
     },
     h('div', { class: 'composer-head' },
       h('select', { name: 'tag', value: draft.tag || TAGS[0], 'aria-label': 'סוג הנושא' }, TAGS.map((t) => h('option', { value: t }, t))),
-      h('input', { name: 'title', required: true, minlength: 4, maxlength: 120, value: draft.title || '', placeholder: 'הכניסו את כותרת הנושא כאן...', 'aria-label': 'כותרת' }),
+      h('input', { name: 'title', required: true, minlength: 4, maxlength: 120, value: draft.title || '', placeholder: 'הכניסו את כותרת הנושא כאן...', 'aria-label': 'כותרת', oninput: (e) => findSimilar(e.target.value) }),
       h('button', { type: 'button', class: 'btn', onclick: (e) => {
         const form = e.currentTarget.form;
         e.currentTarget.textContent = form.classList.toggle('collapsed') ? 'הצגה' : 'הסתרה';
@@ -617,6 +885,7 @@ async function editorView(params, editId) {
         navigate(old ? `#/topic/${editId}` : type === 'dev' ? '#/dev' : '#/ideas');
       } }, 'ביטול'),
       h('button', { class: 'btn primary send-button', onclick: (e) => e.currentTarget.form.classList.remove('collapsed') }, old ? 'שמירה' : 'שליחה')),
+    similar,
     error,
     ideaSelect ? h('label', null, 'הרעיון', ideaSelect, moreIdeas) : null,
     type === 'dev' ? h('label', null, 'קישור לתוכנה', h('input', { name: 'link', type: 'url', dir: 'ltr', required: true, maxlength: 500, placeholder: 'https://', value: draft.link || '' })) : null,
@@ -696,6 +965,11 @@ function aboutSettings(user) {
     pictureSettings(user.likes || 0));
 }
 
+const BADGE_HINTS = {
+  'ממציא': '3 רעיונות ומעלה', 'מגשים': 'פיתוח אחד ומעלה', 'בודק זהב': '10 תגובות ומעלה',
+  'ממציא ראשון': 'רעיון שלו פותח', 'שנה בבית היוצר': 'חשבון בן שנה',
+};
+
 const userCards = (names, empty) => (names.length
   ? h('div', { class: 'people' }, names.map((n) => h('a', { class: 'person', href: `#/user/${encodeURIComponent(n)}` }, avatar(n), h('b', null, n))))
   : h('div', { class: 'empty' }, empty));
@@ -747,14 +1021,20 @@ async function userView(name, params, tab = '') {
       h('div', { class: 'who' }, h('h1', null, user.username),
         h('div', { class: 'hint' }, `@${user.username}`,
           user.isAdmin ? h('span', { class: 'tag t2' }, 'מנהל') : user.isMod ? h('span', { class: 'tag t3' }, 'מנחה') : null,
-          user.blocked ? h('span', { class: 'tag t4' }, 'חסום') : null)),
+          user.blocked ? h('span', { class: 'tag t4' }, 'חסום') : null),
+        user.badges?.length ? h('div', { class: 'medals' }, user.badges.map((b) => h('span', { class: 'tag medal', title: BADGE_HINTS[b] }, b))) : null,
+        !own && isHidden(user.username) ? h('div', { class: 'hint' }, 'ההודעות של המשתמש הזה מוסתרות אצלכם, בדפדפן הזה בלבד.') : null),
       h('div', { class: 'actions' },
         state.user && !own ? h('button', { type: 'button', class: `btn${user.followed ? '' : ' primary'}`, onclick: (e) => act(e.currentTarget, async () => {
           await api(`users/${encodeURIComponent(name)}/follow`, { method: 'POST', body: { on: !user.followed } });
           await render();
         }) }, user.followed ? 'ביטול מעקב' : 'מעקב') : null,
         state.user && !own ? h('a', { class: 'btn', href: `#/chat/${encodeURIComponent(user.username)}` }, 'שליחת הודעה') : null,
-        state.user && !own && isStaff() ? h('button', { type: 'button', class: 'btn', onclick: () => manageUser(user) }, 'פעולות ניהול') : null)),
+        state.user && !own && isStaff() ? h('button', { type: 'button', class: 'btn', onclick: () => manageUser(user) }, 'פעולות ניהול') : null,
+        own ? null : h('button', { type: 'button', class: 'btn', onclick: (e) => act(e.currentTarget, async () => {
+          toggleHidden(user.username);
+          await render();
+        }) }, isHidden(user.username) ? 'ביטול ההסתרה' : 'הסתרת ההודעות'))),
     h('div', { class: 'profile-body' },
       h('nav', { class: 'profile-tabs' }, side('', 'אודות'), side('posts', 'פוסטים', user.replies), side('topics', 'נושאים', user.topics),
         side('followers', 'עוקבים', user.followers), side('following', 'עוקב אחרי', user.following)),
@@ -965,13 +1245,15 @@ async function rulesView() {
 /* ---------- ניתוב ---------- */
 
 // כותרות הדפים, כמו בקבצים ש-make-pages.cjs יוצר
-const PAGE_TITLES = { "": "בית היוצר - פורום רעיונות לתוכנות", dev: "פיתוחים שפותחו · בית היוצר", rules: "חוקי הפורום · בית היוצר", users: "משתמשים · בית היוצר", login: "כניסה והרשמה · בית היוצר" };
+const PAGE_TITLES = { "": "בית היוצר - פורום רעיונות לתוכנות", dev: "פיתוחים שפותחו · בית היוצר", rules: "חוקי הפורום · בית היוצר", users: "משתמשים · בית היוצר", login: "כניסה והרשמה · בית היוצר", my: "האזור שלי · בית היוצר", leaders: "טבלת מובילים · בית היוצר" };
 
 async function render() {
   const current = ++renderId;
   clearInterval(chatTimer);
   clearInterval(viewersTimer);
   $('popup').hidden = true;
+  touchVisit();
+  if (freshTopic && !route().startsWith(`topic/${freshTopic.id}`)) freshTopic = null;
   document.title = PAGE_TITLES[route().split(/[/?]/)[0]] || CONFIG.name;
   drawSidebars();
   const view = $('view');
@@ -998,6 +1280,8 @@ async function render() {
       chat: () => chatView(arg),
       login: loginView,
       rules: rulesView,
+      my: () => myView(arg, params),
+      leaders: leadersView,
       admin: () => adminView(arg, params),
     };
     const content = await (views[page] || views.ideas)();
@@ -1030,6 +1314,9 @@ document.addEventListener('click', (e) => {
   navigate(a.hash.startsWith('#/') ? a.hash : `#/${a.pathname.slice(BASE.length)}${a.search}`);
 });
 setInterval(() => { if (API && state.user && !document.hidden) refreshMe().catch(() => {}); }, 60000);
+// שבת וחג: בודקים כל דקה, וגם כשחוזרים לחלון
+setInterval(() => { if (!document.hidden) { touchVisit(); checkStatus(); } }, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) checkStatus(); });
 
 const LOAD_MS = 30000;
 
@@ -1115,5 +1402,6 @@ async function connect() {
 
 window.addEventListener('DOMContentLoaded', () => {
   drawSidebars();
+  checkStatus();
   connect();
 });

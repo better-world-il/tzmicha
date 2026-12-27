@@ -1,0 +1,18 @@
+{
+  "id": "/tzmicha/",
+  "name": "בית היוצר",
+  "short_name": "בית היוצר",
+  "description": "פורום רעיונות לתוכנות: מעלים רעיונות, ומפתחים הופכים אותם למציאות.",
+  "lang": "he",
+  "dir": "rtl",
+  "start_url": "/tzmicha/",
+  "scope": "/tzmicha/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1565d8",
+  "icons": [
+    { "src": "/tzmicha/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/tzmicha/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/tzmicha/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

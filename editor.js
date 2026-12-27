@@ -44,7 +44,7 @@ function inline(value, depth = 0) {
     else if (g.image) out.push(g.image.startsWith(`${API}/api/img/`)
       ? h('img', { src: g.image, alt: g.alt, loading: 'lazy', referrerpolicy: 'no-referrer' }) : outside(g.image, g.alt || 'קישור לתמונה'));
     else if (g.href) out.push(outside(g.href, inner(g.label)));
-    else if (g.color) out.push(h('span', { style: `color:${g.color}` }, inner(g.colored)));
+    else if (g.color) out.push(h('span', { class: 'colored', style: `--c:${g.color}` }, inner(g.colored)));
     else if (g.spoiler !== undefined) out.push(...spoiler(inner(g.spoiler)));
     else if (g.both !== undefined) out.push(h('b', null, h('i', null, inner(g.both))));
     else if (g.bold !== undefined) out.push(h('b', null, inner(g.bold)));
@@ -201,6 +201,33 @@ async function shrinkImage(file) {
   throw new Error('התמונה גדולה מדי');
 }
 
+// זיהוי קישורים, זהה ל-hasLink ב-worker/worker.js, כדי שהאזהרה תופיע בדיוק כשההודעה תעוכב
+const TLDS = ['com', 'net', 'org', 'edu', 'gov', 'il', 'co', 'io', 'me', 'ly', 'app', 'dev', 'info', 'biz', 'xyz', 'online', 'site', 'store', 'tech', 'ai',
+  'gl', 'gg', 'to', 'cc', 'tv', 'us', 'uk', 'de', 'fr', 'ru', 'cn', 'in', 'ca', 'au', 'eu', 'nl', 'es', 'it', 'ch', 'pl', 'br', 'jp', 'tk', 'ml', 'ga', 'cf', 'gq',
+  'club', 'shop', 'live', 'pro', 'cloud', 'space', 'website', 'fun', 'icu', 'blog', 'art', 'win', 'vip', 'mobi', 'asia', 'fm', 'im', 'ws', 'vc', 'buzz',
+  'digital', 'email', 'network', 'software', 'download', 'media', 'world', 'today', 'tools', 'zone', 'news'];
+const DOMAIN = new RegExp(`(?<![a-z0-9_-])(?<![a-z0-9_-]\\.)(?:[a-z0-9_-]+\\.)+(?:${TLDS.join('|')})(?![a-z0-9_-])(?:[/?#:][^\\s)]*)?`, 'gi');
+const DOTNET = /^(?:asp|vb|ado|ml)\.net$/i;
+
+// קישור לפורום עצמו, או תמונה שהועלתה אליו
+function ownLink(address) {
+  const clean = address.replace(/[\]\[.,;:!?'"<>*~|`}{]+$/, '');
+  if (!/^[\p{L}\p{M}\p{N}_.~:/?#%=&+-]+$/u.test(clean) || clean.indexOf('://', 8) >= 0) return false;
+  let url;
+  try { url = new URL(clean); } catch { return false; }
+  if (url.origin === new URL(API).origin && url.pathname.startsWith('/api/img/')) return true;
+  return url.host === location.host && `${url.pathname}/`.startsWith(BASE);
+}
+
+// יש בטקסט קישור אל מחוץ לפורום
+function hasOutsideLink(content) {
+  const rest = String(content).normalize('NFKC').replace(/[\u00AD\u200B-\u200F\u2060\uFEFF]/g, '')
+    .replace(/https?:\/\/[^\s)]+/gi, (address) => (ownLink(address) ? ' ' : address));
+  if (/[a-z]:\/\/[^\s/]/i.test(rest) || /(?<![a-z0-9])www\.[a-z0-9]/i.test(rest)) return true;
+  if (/(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}[/:][a-z0-9]/i.test(rest) || /[\p{L}\p{N}-]\.קום(?!\p{L})/u.test(rest)) return true;
+  return [...rest.matchAll(DOMAIN)].some(([found]) => !DOTNET.test(found) && !ownLink(`https://${found.replace(/^[-_]+/, '')}`));
+}
+
 // עוטף תיבת טקסט בסרגל כלים ובתצוגה מקדימה
 function editor(area) {
   area.classList.add('editor-area');
@@ -331,9 +358,23 @@ function editor(area) {
     tool('help', 'עזרה', () => openPanel('help', HELP.map(([syntax, meaning]) => h('div', null, h('code', { dir: 'auto' }, syntax), ` ${meaning}`)))),
   );
 
+  // הודעה עם קישור מחכה לאישור מנהל. נבדקות גם הכותרת ושדה הקישור. לצוות אין המתנה
+  const linkNote = h('div', { class: 'link-warning', role: 'status', hidden: true }, 'יש בהודעה קישור, ולכן היא תחכה לאישור מנהל לפני הפרסום.');
+  const checkLinks = () => {
+    const fields = area.form && area.form.elements;
+    const text = [fields?.title?.value, fields?.link?.value, area.value].filter(Boolean).join('\n');
+    linkNote.hidden = isStaff() || !hasOutsideLink(text);
+  };
+
   root = h('div', { class: `editor${localStorage.getItem('preview') === '0' ? ' no-preview' : ''}` },
-    tools, panel, h('div', { class: 'editor-panes' }, area, preview));
+    tools, panel, h('div', { class: 'editor-panes' }, area, preview), linkNote);
   area.addEventListener('input', draw);
+  area.addEventListener('input', checkLinks);
+  // הטופס עוטף את העורך רק אחרי שהוא נבנה
+  setTimeout(() => {
+    if (area.form) area.form.addEventListener('input', checkLinks);
+    checkLinks();
+  });
   area.addEventListener('keydown', (e) => {
     if (!(e.ctrlKey || e.metaKey)) return;
     if (e.code === 'KeyB') { e.preventDefault(); wrap('**', '**', 'טקסט מודגש'); }

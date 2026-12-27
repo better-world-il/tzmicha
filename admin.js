@@ -1,7 +1,7 @@
 // פורום צמיחה: מסך הניהול, דיווחים ופעולות על משתמשים
 'use strict';
 
-const REPORT_REASONS = ['ספאם או פרסומת', 'תוכן לא ראוי', 'פגיעה באדם', 'פרטים אישיים', 'תוכנה או קישור מזיקים', 'אחר'];
+const REPORT_REASONS = ['ספאם או פרסומת', 'תוכן לא ראוי', 'פגיעה באדם', 'פרטים אישיים', 'תוכנה או קישור מזיקים', 'קישור שבור', 'אחר'];
 const roleName = (u) => (u.isAdmin ? 'מנהל' : u.isMod ? 'מנחה' : 'משתמש');
 const dateTime = (time) => new Date(time).toLocaleString('he-IL', { dateStyle: 'short', timeStyle: 'short' });
 
