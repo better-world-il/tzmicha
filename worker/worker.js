@@ -4,6 +4,7 @@
 // אימות טלפון (אופציונלי): שני Secrets בשם VERIFY_PHONE (מספר המערכת בימות המשיח) ו-YEMOT_SECRET (סיסמה שאתם בוחרים).
 // אופציונלי: משתנה GOOGLE_CLIENT_ID (מזהה לקוח מגוגל, לא סוד) מפעיל "התחברות עם גוגל".
 // אופציונלי: משתנה ALLOWED_ORIGIN (למשל https://name.github.io) כדי שרק האתר שלך יוכל לפנות לשרת מדפדפן.
+// אופציונלי: משתנה SITE_URL, כתובת הפורום עצמו (קישורים אליה לא ממתינים לאישור).
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -52,10 +53,17 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS pending_user ON pending (user_id)`,
   // מי כבר ראה את הכללים. נשמר רק גיבוב סודי של כתובת ה-IP, לא הכתובת
   `CREATE TABLE IF NOT EXISTS agreed_ips (ip_hash TEXT PRIMARY KEY, created_at INTEGER NOT NULL)`,
+  // "אני על זה", "צריך", מעקב אחרי נושא ושמירה
+  `CREATE TABLE IF NOT EXISTS claims (topic_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id))`,
+  `CREATE TABLE IF NOT EXISTS needs (topic_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id))`,
+  `CREATE TABLE IF NOT EXISTS topic_follows (topic_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id))`,
+  `CREATE TABLE IF NOT EXISTS saves (topic_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id))`,
+  `CREATE INDEX IF NOT EXISTS topics_user ON topics (user_id, deleted)`,
+  `CREATE INDEX IF NOT EXISTS replies_user ON replies (user_id, deleted)`,
 ];
 
 // עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
@@ -72,6 +80,7 @@ const MIGRATIONS = [
   "ALTER TABLE users ADD COLUMN about TEXT NOT NULL DEFAULT ''",
   'ALTER TABLE users ADD COLUMN views INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE topics ADD COLUMN solved_reply INTEGER',
 ];
 
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
@@ -270,30 +279,68 @@ const TOPIC_COLUMNS = `t.id, t.type, t.title, t.tag, t.link, t.idea_id AS ideaId
   (SELECT COUNT(*) FROM topics d WHERE d.idea_id = t.id AND d.deleted = 0) AS developments,
   EXISTS (SELECT 1 FROM likes l WHERE l.topic_id = t.id AND l.user_id = ?) AS liked,
   (SELECT COUNT(*) FROM dislikes d WHERE d.topic_id = t.id) AS dislikes,
-  EXISTS (SELECT 1 FROM dislikes d WHERE d.topic_id = t.id AND d.user_id = ?) AS disliked`;
+  EXISTS (SELECT 1 FROM dislikes d WHERE d.topic_id = t.id AND d.user_id = ?) AS disliked,
+  (SELECT COUNT(*) FROM needs n WHERE n.topic_id = t.id) AS needs,
+  EXISTS (SELECT 1 FROM needs n WHERE n.topic_id = t.id AND n.user_id = ?) AS needed,
+  (SELECT COUNT(*) FROM claims c WHERE c.topic_id = t.id) AS claims,
+  EXISTS (SELECT 1 FROM claims c WHERE c.topic_id = t.id AND c.user_id = ?) AS claimed,
+  EXISTS (SELECT 1 FROM topic_follows f WHERE f.topic_id = t.id AND f.user_id = ?) AS followed,
+  EXISTS (SELECT 1 FROM saves s WHERE s.topic_id = t.id AND s.user_id = ?) AS saved,
+  (SELECT r.id FROM replies r WHERE r.id = t.solved_reply AND r.topic_id = t.id AND r.deleted = 0) AS solvedReply`;
+// מזהה המשתמש, פעם אחת לכל סימן שאלה שבעמודות
+const COLUMN_USERS = TOPIC_COLUMNS.split('?').length - 1;
+const columnArgs = (me) => Array(COLUMN_USERS).fill(me ? me.id : 0);
+const LIST_COLUMNS = `${TOPIC_COLUMNS},
+  (SELECT substr(r.body, 1, 120) FROM replies r WHERE r.topic_id = t.id AND r.deleted = 0 ORDER BY r.id DESC LIMIT 1) AS lastReply,
+  (SELECT ru.username FROM replies r JOIN users ru ON ru.id = r.user_id WHERE r.topic_id = t.id AND r.deleted = 0 ORDER BY r.id DESC LIMIT 1) AS lastReplyBy`;
+// "חם": לייקים, "צריך" ותגובות, מחולקים בגיל הנושא בימים, כדי שחדשים יעלו
+const hotOrder = (now) => `(2.0 + (SELECT COUNT(*) FROM likes l WHERE l.topic_id = t.id)
+    + (SELECT COUNT(*) FROM needs n WHERE n.topic_id = t.id)
+    + (SELECT COUNT(*) FROM replies r WHERE r.topic_id = t.id AND r.deleted = 0))
+  / ((${Math.trunc(now)} - t.created_at) / 86400000.0 + 2) DESC`;
+const WAITING_MS = 14 * 24 * 60 * 60 * 1000;
+// lower של SQLite מקטין רק אותיות באנגלית
+const lowerAscii = (value) => value.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 async function listTopics(env, params, me) {
   const where = ['t.deleted = 0'];
-  const args = [me ? me.id : 0, me ? me.id : 0];
+  const args = columnArgs(me);
+  // רשימות אישיות: רק למשתמש מחובר
+  const personal = ['saved', 'followed', 'mine'].filter((name) => params.get(name) === '1');
+  if (personal.length && !me) fail(401, 'צריך להתחבר');
+  for (const name of personal) {
+    where.push({
+      saved: 'EXISTS (SELECT 1 FROM saves s WHERE s.topic_id = t.id AND s.user_id = ?)',
+      followed: 'EXISTS (SELECT 1 FROM topic_follows f WHERE f.topic_id = t.id AND f.user_id = ?)',
+      mine: 't.user_id = ?',
+    }[name]);
+    args.push(me.id);
+  }
+  if (params.get('waiting') === '1') {
+    where.push(`t.type = 'idea' AND t.created_at < ?
+      AND NOT EXISTS (SELECT 1 FROM topics d WHERE d.idea_id = t.id AND d.deleted = 0)
+      AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.topic_id = t.id)`);
+    args.push(Date.now() - WAITING_MS);
+  }
   const type = params.get('type');
   if (type === 'idea' || type === 'dev') { where.push('t.type = ?'); args.push(type); }
   if (params.get('user')) { where.push('u.username = ?'); args.push(params.get('user')); }
   if (TAGS.includes(params.get('tag'))) { where.push('t.tag = ?'); args.push(params.get('tag')); }
   const search = (params.get('q') || '').trim().slice(0, 60);
   if (search) {
-    where.push(`(t.title LIKE ? ESCAPE '!' OR t.body LIKE ? ESCAPE '!')`);
-    const like = `%${search.replace(/[!%_]/g, '!$&')}%`;
-    args.push(like, like);
+    // instr ולא LIKE: ב-D1 תבנית LIKE מוגבלת ל-50 בתים, וזה פחות מ-25 אותיות בעברית
+    where.push(`(instr(lower(t.title), ?) > 0 OR instr(lower(t.body), ?) > 0
+      OR EXISTS (SELECT 1 FROM replies r WHERE r.topic_id = t.id AND r.deleted = 0 AND instr(lower(r.body), ?) > 0))`);
+    const needle = lowerAscii(search);
+    args.push(needle, needle, needle);
   }
   if (params.get('open') === '1') where.push('NOT EXISTS (SELECT 1 FROM topics d WHERE d.idea_id = t.id AND d.deleted = 0)');
-  const order = { new: 't.created_at DESC', likes: 'likes DESC, t.created_at DESC', active: 't.last_activity DESC' }[params.get('sort')]
+  const order = { new: 't.created_at DESC', likes: 'likes DESC, t.created_at DESC', active: 't.last_activity DESC', hot: hotOrder(Date.now()) }[params.get('sort')]
     || 't.last_activity DESC';
   const page = Math.max(0, parseInt(params.get('page'), 10) || 0);
-  // נושאים נעוצים בראש הרשימות, לא בחיפוש ולא בדף של משתמש
-  const pinned = !search && !params.get('user') ? 't.pinned DESC, ' : '';
-  const rows = await all(env, `SELECT ${TOPIC_COLUMNS},
-      (SELECT substr(r.body, 1, 120) FROM replies r WHERE r.topic_id = t.id AND r.deleted = 0 ORDER BY r.id DESC LIMIT 1) AS lastReply,
-      (SELECT ru.username FROM replies r JOIN users ru ON ru.id = r.user_id WHERE r.topic_id = t.id AND r.deleted = 0 ORDER BY r.id DESC LIMIT 1) AS lastReplyBy
+  // נושאים נעוצים בראש הרשימות, לא בחיפוש, לא בדף של משתמש ולא ברשימות אישיות
+  const pinned = !search && !params.get('user') && !personal.length ? 't.pinned DESC, ' : '';
+  const rows = await all(env, `SELECT ${LIST_COLUMNS}
     FROM topics t JOIN users u ON u.id = t.user_id WHERE ${where.join(' AND ')} ORDER BY ${pinned}${order}, t.id DESC LIMIT ? OFFSET ?`,
     ...args, PAGE_SIZE + 1, page * PAGE_SIZE);
   return { topics: rows.slice(0, PAGE_SIZE), more: rows.length > PAGE_SIZE };
@@ -321,7 +368,7 @@ async function getTopic(env, id, me, countView) {
   const results = await env.DB.batch([
     ...(countView ? [q(env, 'UPDATE topics SET views = views + 1 WHERE id = ? AND deleted = 0', id)] : []),
     q(env, `SELECT ${TOPIC_COLUMNS}, t.body FROM topics t JOIN users u ON u.id = t.user_id
-      WHERE t.id = ? AND t.deleted = 0`, me ? me.id : 0, me ? me.id : 0, id),
+      WHERE t.id = ? AND t.deleted = 0`, ...columnArgs(me), id),
     q(env, `SELECT r.id, r.body, r.created_at AS createdAt, u.username AS author,
         (SELECT COUNT(*) FROM reply_likes l WHERE l.reply_id = r.id) AS likes,
         EXISTS (SELECT 1 FROM reply_likes l WHERE l.reply_id = r.id AND l.user_id = ?) AS liked,
@@ -330,14 +377,19 @@ async function getTopic(env, id, me, countView) {
       FROM replies r JOIN users u ON u.id = r.user_id WHERE r.topic_id = ? AND r.deleted = 0 ORDER BY r.id LIMIT 500`, me ? me.id : 0, me ? me.id : 0, id),
     q(env, `SELECT t.id, t.title, t.link, u.username AS author FROM topics t JOIN users u ON u.id = t.user_id
       WHERE t.idea_id = ? AND t.deleted = 0 ORDER BY t.id`, id),
+    claimersQuery(env, id),
   ]);
-  const [found, replies, developments] = results.slice(-3).map((r) => r.results);
+  const [found, replies, developments, claimed] = results.slice(-4).map((r) => r.results);
   const topic = found[0];
   if (!topic) fail(404, 'הנושא לא נמצא');
   const idea = topic.ideaId
     ? await one(env, 'SELECT id, title FROM topics WHERE id = ? AND deleted = 0', topic.ideaId) : null;
-  return { topic, replies, developments, idea };
+  const claimers = claimed.map((r) => r.username);
+  return { topic: { ...topic, claimers }, replies, developments, idea, claimers };
 }
+
+const claimersQuery = (env, id) => q(env, `SELECT u.username FROM claims c JOIN users u ON u.id = c.user_id
+  WHERE c.topic_id = ? ORDER BY c.created_at, c.rowid`, id);
 
 async function notify(env, userId, actorId, type, topicId) {
   if (userId === actorId) return;
@@ -345,7 +397,7 @@ async function notify(env, userId, actorId, type, topicId) {
     userId, actorId, type, topicId, Date.now());
 }
 
-async function createTopic(env, body, me) {
+async function createTopic(env, body, me, origin) {
   const type = body.type === 'dev' ? 'dev' : 'idea';
   const title = text(body.title, 'כותרת', 4, 120);
   const content = text(body.body, 'תוכן', 10, 8000);
@@ -360,7 +412,7 @@ async function createTopic(env, body, me) {
   }
   await limit(env, `topic:${me.id}`, 10, 60);
   const data = { type, title, content, tag, url, ideaId: idea ? idea.id : null };
-  const reasons = await inspectText(env, [title, content, url].join('\n'));
+  const reasons = await inspectPost(env, me, [title, content, url].join('\n'), origin);
   return reasons.length ? hold(env, 'topic', me, data, reasons) : publishTopic(env, data, me.id);
 }
 
@@ -415,12 +467,12 @@ async function toggleDislike(env, kind, id, me) {
   return { liked: likes.mine, likes: likes.n, disliked, dislikes: dislikes.n };
 }
 
-async function addReply(env, id, body, me) {
+async function addReply(env, id, body, me, origin) {
   const content = text(body.body, 'תגובה', 1, 4000);
   const [topic] = await Promise.all([findTopic(env, id), checkWords(env, content)]);
   if (topic.locked && !isStaff(me)) fail(403, 'הנושא נעול לתגובות');
   await limit(env, `reply:${me.id}`, 30, 10);
-  const reasons = await inspectText(env, content);
+  const reasons = await inspectPost(env, me, content, origin);
   return reasons.length ? hold(env, 'reply', me, { topicId: id, content }, reasons) : publishReply(env, topic, content, me.id);
 }
 
@@ -433,24 +485,33 @@ async function publishReply(env, topic, content, userId) {
     // בלי התראה למי שמגיב בנושא של עצמו
     ...(topic.user_id === userId ? [] : [q(env, "INSERT INTO notifications (user_id, actor_id, type, topic_id, created_at) VALUES (?, ?, 'reply', ?, ?)",
       topic.user_id, userId, id, now)]),
+    // עוקבי הנושא, בלי הכותב ובלי בעל הנושא שכבר קיבל
+    q(env, `INSERT INTO notifications (user_id, actor_id, type, topic_id, created_at)
+      SELECT user_id, ?, 'reply', ?, ? FROM topic_follows WHERE topic_id = ? AND user_id <> ? AND user_id <> ?`,
+    userId, id, now, id, userId, topic.user_id),
   ]);
   // תיוג @שם בתוך תגובה
   const names = [...new Set([...content.matchAll(/@([\p{L}\p{N}_-]{2,20})/gu)].map((m) => m[1]))].slice(0, 5);
+  const mentioned = new Set();
   for (const name of names) {
-    const user = await one(env, 'SELECT id FROM users WHERE username = ?', name);
-    if (user && user.id !== topic.user_id) await notify(env, user.id, userId, 'mention', id);
+    const user = await one(env, `SELECT id, EXISTS (SELECT 1 FROM topic_follows f WHERE f.topic_id = ? AND f.user_id = users.id) AS following
+      FROM users WHERE username = ?`, id, name);
+    // בעל הנושא ועוקביו כבר קיבלו התראה על התגובה
+    if (!user || user.id === topic.user_id || user.following || mentioned.has(user.id)) continue;
+    mentioned.add(user.id);
+    await notify(env, user.id, userId, 'mention', id);
   }
   return { ok: true };
 }
 
-async function editTopic(env, topic, body, me) {
+async function editTopic(env, topic, body, me, origin) {
   const title = text(body.title, 'כותרת', 4, 120);
   const content = text(body.body, 'תוכן', 10, 8000);
   await checkWords(env, title, content);
   const url = topic.type === 'dev' ? link(body.link) : '';
   await limit(env, `edit:${me.id}`, 30, 10);
   const data = { topicId: topic.id, title, content, tag: TAGS.includes(body.tag) ? body.tag : topic.tag, url };
-  const reasons = await inspectText(env, [title, content, url].join('\n'));
+  const reasons = await inspectPost(env, me, [title, content, url].join('\n'), origin);
   // עריכה חדשה מחליפה עריכה קודמת שעוד ממתינה
   await run(env, "DELETE FROM pending WHERE kind = 'edit' AND json_extract(data, '$.topicId') = ?", topic.id);
   if (reasons.length) return { ...await hold(env, 'edit', me, data, reasons), id: topic.id };
@@ -463,12 +524,131 @@ async function publishEdit(env, { topicId, title, content, tag, url }) {
   return { id: topicId };
 }
 
+/* ---------- "צריך", "אני על זה", מעקב, שמירה ותשובה שעזרה ---------- */
+
+// מוסיף את הסימון אם אין, ומסיר אם יש. מחזיר אם הוא קיים עכשיו
+async function toggleMark(env, table, id, me, canAdd) {
+  const removed = await run(env, `DELETE FROM ${table} WHERE topic_id = ? AND user_id = ?`, id, me.id);
+  if (removed.meta.changes) return false;
+  if (canAdd) canAdd();
+  await run(env, `INSERT OR IGNORE INTO ${table} (topic_id, user_id, created_at) VALUES (?, ?, ?)`, id, me.id, Date.now());
+  return true;
+}
+
+const countMarks = async (env, table, id) => (await one(env, `SELECT COUNT(*) AS n FROM ${table} WHERE topic_id = ?`, id)).n;
+
+async function markTopic(env, id, action, me) {
+  const topic = await findTopic(env, id);
+  if ((action === 'need' || action === 'claim') && topic.type !== 'idea') fail(400, 'אפשר לסמן כך רק רעיונות');
+  await limit(env, `mark:${me.id}`, 120, 10);
+  if (action === 'follow') return { followed: await toggleMark(env, 'topic_follows', id, me) };
+  if (action === 'save') return { saved: await toggleMark(env, 'saves', id, me) };
+  if (action === 'need') {
+    const needed = await toggleMark(env, 'needs', id, me);
+    return { needed, needs: await countMarks(env, 'needs', id) };
+  }
+  // בנושא נעול אי אפשר להצטרף, אבל אפשר להסיר את הסימון
+  const claimed = await toggleMark(env, 'claims', id, me, () => { if (topic.locked) fail(403, 'הנושא נעול'); });
+  await run(env, "DELETE FROM notifications WHERE type = 'claim' AND actor_id = ? AND topic_id = ? AND is_read = 0", me.id, id);
+  if (claimed) await notify(env, topic.user_id, me.id, 'claim', id);
+  const claimers = (await claimersQuery(env, id).all()).results.map((r) => r.username);
+  return { claimed, claims: claimers.length, claimers };
+}
+
+// התגובה שעזרה. רק כותב הנושא או הצוות
+async function solveTopic(env, id, body, me) {
+  const topic = await findTopic(env, id);
+  if (topic.user_id !== me.id && !isStaff(me)) fail(403, 'רק מי שפתח את הנושא או הצוות יכולים לסמן תשובה');
+  const replyId = body.replyId == null ? null : Number(body.replyId) || 0;
+  const reply = replyId === null ? null
+    : (await one(env, 'SELECT id, user_id FROM replies WHERE id = ? AND topic_id = ? AND deleted = 0', replyId, id)) || fail(404, 'התגובה לא נמצאה');
+  if (topic.solved_reply === replyId) return { solvedReply: replyId };
+  await limit(env, `mark:${me.id}`, 120, 10);
+  await run(env, 'UPDATE topics SET solved_reply = ? WHERE id = ?', replyId, id);
+  await run(env, "DELETE FROM notifications WHERE type = 'solved' AND topic_id = ? AND is_read = 0", id);
+  if (reply) await notify(env, reply.user_id, me.id, 'solved', id);
+  return { solvedReply: replyId };
+}
+
+/* ---------- עמוד הבית: רעיון השבוע, נושאים דומים, אקראי ומובילים ---------- */
+
+async function highlights(env, me) {
+  const [weekIdea, stats] = await Promise.all([
+    // הרעיון שקיבל הכי הרבה לייקים בשבוע האחרון
+    one(env, `SELECT ${LIST_COLUMNS} FROM topics t JOIN users u ON u.id = t.user_id
+      JOIN (SELECT topic_id, COUNT(*) AS n FROM likes WHERE created_at > ? GROUP BY topic_id) w ON w.topic_id = t.id
+      WHERE t.deleted = 0 AND t.type = 'idea' ORDER BY w.n DESC, t.created_at DESC, t.id DESC LIMIT 1`,
+    ...columnArgs(me), Date.now() - 7 * DAY_MS),
+    one(env, `SELECT
+      (SELECT COUNT(*) FROM topics WHERE type = 'idea' AND deleted = 0) AS ideas,
+      (SELECT COUNT(*) FROM topics WHERE type = 'dev' AND deleted = 0) AS developments,
+      (SELECT COUNT(*) FROM users WHERE blocked = 0 OR (blocked_until > 0 AND blocked_until <= ?)) AS members`, Date.now()),
+  ]);
+  return { weekIdea: weekIdea || null, stats };
+}
+
+// מילים נפוצות שלא מעידות על דמיון בין רעיונות
+const COMMON_WORDS = new Set(['אתר', 'אתרים', 'אפליקציה', 'אפליקציית', 'תוכנה', 'תוכנת', 'תוסף', 'רעיון', 'כלי', 'מערכת', 'של', 'את', 'על', 'עם', 'או', 'גם', 'כל',
+  'לא', 'אם', 'כדי', 'בשביל', 'עבור', 'לכל', 'שיהיה', 'יהיה', 'זה', 'יש', 'אין', 'איך', 'מה', 'למחשב', 'מחשב']);
+
+async function similarIdeas(env, title) {
+  const words = [...new Set(bare(title.slice(0, 120)).split(/[^\p{L}\p{N}"'׳״]+/u)
+    .map((word) => word.replace(/^["'׳״]+|["'׳״]+$/g, ''))
+    .filter((word) => word.length >= 2 && !COMMON_WORDS.has(word))
+    // בלי אות השימוש בתחילת מילה ארוכה: "ולניהול" ימצא גם "לניהול"
+    .map((word) => (word.length >= 5 && /^[והבלש]/.test(word) ? word.slice(1) : word))
+    .filter((word) => !COMMON_WORDS.has(word)))].slice(0, 6);
+  if (!words.length) return { topics: [] };
+  // מילה בכותרת שווה 3 נקודות ובתוכן נקודה אחת
+  const score = words.map(() => '3 * (instr(lower(t.title), ?) > 0) + (instr(lower(t.body), ?) > 0)').join(' + ');
+  const rows = await all(env, `SELECT id, title, likes FROM (
+      SELECT t.id, t.title, (SELECT COUNT(*) FROM likes l WHERE l.topic_id = t.id) AS likes, ${score} AS score
+      FROM topics t WHERE t.type = 'idea' AND t.deleted = 0)
+    WHERE score >= 2 ORDER BY score DESC, likes DESC, id DESC LIMIT 5`, ...words.flatMap((word) => [word, word]));
+  return { topics: rows };
+}
+
+const randomIdea = async (env) =>
+  (await one(env, "SELECT id, title FROM topics WHERE type = 'idea' AND deleted = 0 ORDER BY RANDOM() LIMIT 1")) || { id: null };
+
+// המובילים ב-30 הימים האחרונים. לייקים: מאחרים, על נושאים ועל תגובות
+const leaders = async (env) => ({
+  leaders: await all(env, `SELECT u.username, SUM(x.ideas) AS ideas, SUM(x.developments) AS developments, SUM(x.likes) AS likes,
+      SUM(x.developments) * 5 + SUM(x.ideas) * 2 + SUM(x.likes) AS points
+    FROM (
+      SELECT user_id, SUM(type = 'idea') AS ideas, SUM(type = 'dev') AS developments, 0 AS likes
+        FROM topics WHERE deleted = 0 AND created_at > ?1 GROUP BY user_id
+      UNION ALL SELECT t.user_id, 0, 0, COUNT(*) FROM likes l JOIN topics t ON t.id = l.topic_id
+        WHERE l.created_at > ?1 AND t.deleted = 0 AND l.user_id <> t.user_id GROUP BY t.user_id
+      UNION ALL SELECT r.user_id, 0, 0, COUNT(*) FROM reply_likes l JOIN replies r ON r.id = l.reply_id JOIN topics t ON t.id = r.topic_id
+        WHERE l.created_at > ?1 AND r.deleted = 0 AND t.deleted = 0 AND l.user_id <> r.user_id GROUP BY r.user_id
+    ) x JOIN users u ON u.id = x.user_id
+    WHERE u.blocked = 0 OR (u.blocked_until > 0 AND u.blocked_until <= ?2)
+    GROUP BY u.id ORDER BY points DESC, developments DESC, u.id LIMIT 20`, Date.now() - 30 * DAY_MS, Date.now()),
+});
+
+async function userBadges(env, u) {
+  const row = await one(env, `SELECT
+    (SELECT COUNT(*) FROM topics WHERE user_id = ?1 AND deleted = 0 AND type = 'idea') AS ideas,
+    (SELECT COUNT(*) FROM topics WHERE user_id = ?1 AND deleted = 0 AND type = 'dev') AS developments,
+    (SELECT COUNT(*) FROM replies r JOIN topics t ON t.id = r.topic_id WHERE r.user_id = ?1 AND r.deleted = 0 AND t.deleted = 0) AS replies,
+    EXISTS (SELECT 1 FROM topics i JOIN topics d ON d.idea_id = i.id AND d.deleted = 0
+      WHERE i.user_id = ?1 AND i.deleted = 0 AND i.type = 'idea') AS opened`, u.id);
+  return [
+    row.ideas >= 3 && 'ממציא',
+    row.developments >= 1 && 'מגשים',
+    row.replies >= 10 && 'בודק זהב',
+    row.opened && 'ממציא ראשון',
+    Date.now() - u.created_at >= 365 * DAY_MS && 'שנה בבית היוצר',
+  ].filter(Boolean);
+}
+
 const findUser = async (env, name) =>
   (await one(env, 'SELECT * FROM users WHERE username = ?', name || '')) || fail(404, 'המשתמש לא נמצא');
 
 /* ---------- ניהול ---------- */
 
-const REPORT_REASONS = ['ספאם או פרסומת', 'תוכן לא ראוי', 'פגיעה באדם', 'פרטים אישיים', 'תוכנה או קישור מזיקים', 'אחר'];
+const REPORT_REASONS = ['ספאם או פרסומת', 'תוכן לא ראוי', 'פגיעה באדם', 'פרטים אישיים', 'תוכנה או קישור מזיקים', 'קישור שבור', 'אחר'];
 const BLOCK_DAYS = [0, 1, 3, 7, 30]; // 0 = ללא הגבלת זמן
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_RULES = [
@@ -569,6 +749,53 @@ async function inspectText(env, content) {
   if (current.trim()) parts.push(current);
   const results = await Promise.all(parts.map((part) => inspect(env, TEXT_CHECKS, part)));
   return [...new Set(results.flat())];
+}
+
+/* ---------- אישור קישורים (נטפרי) ---------- */
+
+const LINK_REASON = 'יש בהודעה קישור';
+const DEFAULT_SITE = 'https://better-world-il.github.io/tzmicha/';
+// בלי סיומות שהן בעיקר שמות קבצים או קוד (js, py, md, sh, zip, name, id)
+const TLDS = ['com', 'net', 'org', 'edu', 'gov', 'il', 'co', 'io', 'me', 'ly', 'app', 'dev', 'info', 'biz', 'xyz', 'online', 'site', 'store', 'tech', 'ai',
+  'gl', 'gg', 'to', 'cc', 'tv', 'us', 'uk', 'de', 'fr', 'ru', 'cn', 'in', 'ca', 'au', 'eu', 'nl', 'es', 'it', 'ch', 'pl', 'br', 'jp', 'tk', 'ml', 'ga', 'cf', 'gq',
+  'club', 'shop', 'live', 'pro', 'cloud', 'space', 'website', 'fun', 'icu', 'blog', 'art', 'win', 'vip', 'mobi', 'asia', 'fm', 'im', 'ws', 'vc', 'buzz',
+  'link', 'digital', 'email', 'network', 'software', 'download', 'media', 'world', 'today', 'tools', 'zone', 'news'];
+// דומיין בלי http, למשל drive.google.com/file. לא מתחילים באמצע מילה
+const DOMAIN = new RegExp(`(?<![a-z0-9_-])(?<![a-z0-9_-]\\.)(?:[a-z0-9_-]+\\.)+(?:${TLDS.join('|')})(?![a-z0-9_-])(?:[/?#:][^\\s)]*)?`, 'gi');
+const DOTNET = /^(?:asp|vb|ado|ml)\.net$/i;
+
+// קישור לפורום עצמו, או תמונה שהועלתה אליו
+function ownLink(address, origin, site) {
+  // בלי סימני פיסוק ועיצוב שנדבקו בסוף
+  const clean = address.replace(/[\]\[.,;:!?'"<>*~|`}{]+$/, '');
+  // תווים כמו @ או גרשיים יכולים להסתיר כתובת אחרת, ולכן קישור כזה לא נחשב של הפורום
+  if (!/^[\p{L}\p{M}\p{N}_.~:/?#%=&+-]+$/u.test(clean) || clean.indexOf('://', 8) >= 0) return false;
+  let url;
+  try { url = new URL(clean); } catch { return false; }
+  if (url.origin === origin && url.pathname.startsWith('/api/img/')) return IMAGE_NAME.test(url.pathname.slice('/api/img/'.length));
+  const home = new URL(site);
+  return url.host === home.host && `${url.pathname}/`.startsWith(home.pathname.replace(/\/*$/, '/'));
+}
+
+// יש בטקסט קישור לאתר אחר. origin היא כתובת השרת (לתמונות)
+function hasLink(env, content, origin) {
+  const site = env.SITE_URL || DEFAULT_SITE;
+  const rest = String(content).normalize('NFKC').replace(/[\u00AD\u200B-\u200F\u2060\uFEFF]/g, '')
+    .replace(/https?:\/\/[^\s)]+/gi, (address) => (ownLink(address, origin, site) ? ' ' : address));
+  if (/[a-z]:\/\/[^\s/]/i.test(rest) || /(?<![a-z0-9])www\.[a-z0-9]/i.test(rest)) return true;
+  // כתובת IP עם נתיב או פורט, ודומיין בעברית
+  if (/(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}[/:][a-z0-9]/i.test(rest) || /[\p{L}\p{N}-]\.קום(?!\p{L})/u.test(rest)) return true;
+  return [...rest.matchAll(DOMAIN)].some((match) => {
+    const found = match[0].replace(/^[-_]+/, '');
+    return !DOTNET.test(found) && !ownLink(`https://${found}`, origin, site);
+  });
+}
+
+// הבדיקה האוטומטית, ואצל מי שאינו בצוות גם קישורים
+async function inspectPost(env, me, content, origin) {
+  const reasons = await inspectText(env, content);
+  if (!isStaff(me) && hasLink(env, content, origin)) reasons.push(LINK_REASON);
+  return reasons;
 }
 
 async function hold(env, kind, me, data, reasons) {
@@ -894,7 +1121,7 @@ async function userProfile(env, u, me, countView) {
     EXISTS (SELECT 1 FROM follows f WHERE f.user_id = u.id AND f.follower_id = ?) AS followed
     FROM users u WHERE u.id = ?`, me ? me.id : 0, u.id);
   return { user: { username: u.username, createdAt: u.created_at, isAdmin: !!u.is_admin, isMod: !!u.is_mod, blocked: isBlocked(u),
-    likes: await likesFromOthers(env, u.id), ...row, followed: !!row.followed } };
+    likes: await likesFromOthers(env, u.id), ...row, followed: !!row.followed, badges: await userBadges(env, u) } };
 }
 
 async function followList(env, u, kind) {
@@ -908,7 +1135,7 @@ const userPosts = async (env, u) => ({ posts: await all(env, `SELECT t.id AS top
   FROM replies r JOIN topics t ON t.id = r.topic_id WHERE r.user_id = ? AND r.deleted = 0 AND t.deleted = 0 ORDER BY r.id DESC LIMIT 50`, u.id) });
 
 // עריכת הפרופיל שלי: טקסט "אודות" ותמונת נושא
-async function setProfile(env, me, body) {
+async function setProfile(env, me, body, origin) {
   // צבע הרקע של האות פתוח לכולם
   if (typeof body.color === 'string') {
     if (!AVATAR_COLORS.includes(body.color)) fail(400, 'צבע לא מוכר');
@@ -919,6 +1146,7 @@ async function setProfile(env, me, body) {
     if (about) {
       await limit(env, `about:${me.id}`, 10, 60);
       await checkWords(env, about);
+      if (!isStaff(me) && hasLink(env, about, origin)) fail(400, 'אי אפשר להוסיף קישורים לטקסט "אודות"');
       const reasons = await inspectText(env, about);
       if (reasons.length) fail(400, `הטקסט לא נשמר: ${reasons.join(', ')}`);
     }
@@ -964,6 +1192,51 @@ async function adminImages(env, url) {
     used: await imageBytesUsed(env), limit: IMAGE_STORAGE,
     images: rows.slice(0, 24).map((r) => ({ ...r, url: `${url.origin}/api/img/${r.name}` })), more: rows.length > 24,
   };
+}
+
+/* ---------- מצב שבת ---------- */
+
+const JERUSALEM = { lat: 31.778, lon: 35.2354 };
+const BEFORE_SUNSET_MS = 40 * 60000;
+const AFTER_SUNSET_MS = 72 * 60000;
+// ימים טובים בארץ ישראל
+const YOM_TOV = { Tishri: [1, 2, 10, 15, 22], Nisan: [15, 21], Sivan: [6] };
+const civilDate = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: 'numeric', day: 'numeric' });
+const hebrewDate = new Intl.DateTimeFormat('en-US-u-ca-hebrew', { timeZone: 'Asia/Jerusalem', month: 'long', day: 'numeric' });
+const dateParts = (format, time) => Object.fromEntries(format.formatToParts(time).map((p) => [p.type, p.value]));
+
+// "יום" כאן הוא מספר הימים מאז 1970 של התאריך בירושלים
+// זמן השקיעה בירושלים (נוסחת השקיעה המקובלת, בדיוק של כדקה)
+function sunset(day) {
+  const rad = Math.PI / 180;
+  const noon = day + 2440588 - 2451545; // ימים מאז שנת 2000
+  const solar = noon - JERUSALEM.lon / 360;
+  const anomaly = ((357.5291 + 0.98560028 * solar) % 360) * rad;
+  const center = 1.9148 * Math.sin(anomaly) + 0.02 * Math.sin(2 * anomaly) + 0.0003 * Math.sin(3 * anomaly);
+  const longitude = ((anomaly / rad + center + 282.9372) % 360) * rad;
+  const transit = solar + 0.0053 * Math.sin(anomaly) - 0.0069 * Math.sin(2 * longitude);
+  const declination = Math.asin(Math.sin(longitude) * Math.sin(23.4397 * rad));
+  const lat = JERUSALEM.lat * rad;
+  const hourAngle = Math.acos((Math.sin(-0.833 * rad) - Math.sin(lat) * Math.sin(declination)) / (Math.cos(lat) * Math.cos(declination)));
+  return Math.round((transit + hourAngle / (2 * Math.PI) + 2451545 - 2440587.5) * DAY_MS);
+}
+
+function holyDay(day) {
+  if (new Date(day * DAY_MS).getUTCDay() === 6) return 'שבת';
+  const { month, day: date } = dateParts(hebrewDate, day * DAY_MS + DAY_MS / 2);
+  return YOM_TOV[month]?.includes(Number(date)) ? 'חג' : null;
+}
+
+// האם האתר סגור ברגע now, ואם כן מתי ייפתח. ימים קדושים צמודים מתאחדים
+function shabbatStatus(now) {
+  const { year, month, day: date } = dateParts(civilDate, now);
+  const today = Date.UTC(year, month - 1, date) / DAY_MS;
+  const entered = (day) => holyDay(day) && now >= sunset(day - 1) - BEFORE_SUNSET_MS;
+  let day = entered(today + 1) ? today + 1 : entered(today) && now < sunset(today) + AFTER_SUNSET_MS ? today : null;
+  if (day === null) return { closed: false, reason: null, opensAt: null };
+  const reason = holyDay(day);
+  while (holyDay(day + 1)) day++;
+  return { closed: true, reason, opensAt: sunset(day) + AFTER_SUNSET_MS };
 }
 
 async function route(env, request, url) {
@@ -1061,7 +1334,13 @@ async function route(env, request, url) {
     return { user: publicUser(me), unreadNotifications: row.n, unreadMessages: row.m, banner, warnings, openReports, openPending };
   }
 
-  if (section === 'profile' && method === 'POST') { needUser(); return setProfile(env, me, await readBody()); }
+  if (section === 'profile' && method === 'POST') { needUser(); return setProfile(env, me, await readBody(), url.origin); }
+
+  if (method === 'GET' && section === 'status') return shabbatStatus(Date.now());
+  if (method === 'GET' && section === 'highlights') return highlights(env, me);
+  if (method === 'GET' && section === 'similar') return similarIdeas(env, url.searchParams.get('q') || '');
+  if (method === 'GET' && section === 'random') return randomIdea(env);
+  if (method === 'GET' && section === 'leaders') return leaders(env);
 
   if (section === 'avatars') {
     if (method === 'GET') return listAvatars(env);
@@ -1122,14 +1401,16 @@ async function route(env, request, url) {
   if (section === 'topics') {
     if (!arg) {
       if (method === 'GET') return listTopics(env, url.searchParams, me);
-      if (method === 'POST') { needUser(); return createTopic(env, await readBody(), me); }
+      if (method === 'POST') { needUser(); return createTopic(env, await readBody(), me, url.origin); }
     }
     if (method === 'GET' && sub === 'viewers') return topicViewers(env, id, me);
     if (method === 'GET' && !sub) return getTopic(env, id, me, url.searchParams.get('view') === '1');
     needUser();
     if (method === 'POST' && sub === 'like') return toggleLike(env, id, me);
     if (method === 'POST' && sub === 'dislike') return toggleDislike(env, 'topic', id, me);
-    if (method === 'POST' && sub === 'replies') return addReply(env, id, await readBody(), me);
+    if (method === 'POST' && sub === 'replies') return addReply(env, id, await readBody(), me, url.origin);
+    if (method === 'POST' && ['need', 'claim', 'follow', 'save'].includes(sub)) return markTopic(env, id, sub, me);
+    if (method === 'POST' && sub === 'solve') return solveTopic(env, id, await readBody(), me);
     if (method === 'POST' && (sub === 'pin' || sub === 'lock')) {
       needStaff();
       await findTopic(env, id);
@@ -1146,7 +1427,7 @@ async function route(env, request, url) {
     if (method === 'PUT' && !sub) {
       const topic = await findTopic(env, id);
       if (topic.user_id !== me.id && !me.is_admin) fail(403, 'אפשר לערוך רק נושא שלך');
-      return editTopic(env, topic, await readBody(), me);
+      return editTopic(env, topic, await readBody(), me, url.origin);
     }
     if (method === 'DELETE' && !sub) {
       const topic = await findTopic(env, id);
@@ -1306,12 +1587,17 @@ export default {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers });
     const reply = (data, status = 200) => new Response(JSON.stringify(data), { status, headers });
     try {
+      const url = new URL(request.url);
+      // בשבת ובחג רק קוראים. אימות הטלפון לא משתנה
+      if (request.method !== 'GET' && url.pathname !== '/api/yemot') {
+        const { closed, opensAt } = shabbatStatus(Date.now());
+        if (closed) return reply({ error: 'האתר סגור בשבת ובחג', closed, opensAt }, 503);
+      }
       if (!env.DB) fail(500, 'חסר חיבור למסד הנתונים: צריך להוסיף Binding מסוג D1 בשם DB');
       if (!schemaReady) {
         await prepareDatabase(env);
         schemaReady = true;
       }
-      const url = new URL(request.url);
       if (url.pathname === '/api/yemot') return await yemotCall(env, request, url);
       if (request.method === 'GET' && url.pathname.startsWith('/api/img/')) return await serveImage(env, url.pathname.slice('/api/img/'.length));
       return reply(await route(env, request, url));
