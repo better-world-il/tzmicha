@@ -60,10 +60,18 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS saves (topic_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id))`,
   `CREATE INDEX IF NOT EXISTS topics_user ON topics (user_id, deleted)`,
   `CREATE INDEX IF NOT EXISTS replies_user ON replies (user_id, deleted)`,
+  // אפליקציות ומכשירים מחוברים. מהמפתח ומהקודים נשמר רק גיבוב. כתובת ה-IP מוצגת רק לבעל החשבון, ונמחקת עם הניתוק
+  `CREATE TABLE IF NOT EXISTS app_devices (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL, device_id TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', platform TEXT NOT NULL DEFAULT '',
+    ip TEXT NOT NULL DEFAULT '', pass_check TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS app_devices_user ON app_devices (user_id)`,
+  // קוד חד-פעמי מהדפדפן (kind = 'code') או קוד שמקלידים ממכשיר אחר (kind = 'user'). user_id ריק = עוד לא אושר
+  `CREATE TABLE IF NOT EXISTS app_codes (code_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, challenge TEXT NOT NULL, device TEXT NOT NULL,
+    user_id INTEGER, pass_check TEXT, expires_at INTEGER NOT NULL)`,
 ];
 
 // עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
-const SCHEMA_VERSION = 12;
+const SCHEMA_VERSION = 13;
 const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
@@ -155,11 +163,14 @@ async function prepareDatabase(env) {
 }
 const bearer = (request) => (request.headers.get('Authorization') || '').replace(/^Bearer /, '');
 
+const clientIp = (request) => request.headers.get('CF-Connecting-IP') || 'local';
+
 async function currentUser(env, request) {
   const token = bearer(request);
   if (!token) return null;
+  const hash = await sha256(token);
   const user = await one(env, `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ? AND s.expires_at > ?`, await sha256(token), Date.now());
+    WHERE s.token_hash = ? AND s.expires_at > ?`, hash, Date.now()) || await appUser(env, request, hash);
   if (!user || isBlocked(user)) return null;
   // "נראה לאחרונה" נשמר לכל היותר פעם ב-5 דקות, כדי לא לכתוב למסד בכל פנייה
   if (Date.now() - user.last_seen > 300000) await run(env, 'UPDATE users SET last_seen = ? WHERE id = ?', Date.now(), user.id);
@@ -218,6 +229,154 @@ async function googleSub(env, credential) {
 
 async function ipHash(env, ip) {
   return sha256(`ip:${await getSetting(env, 'ip_salt', '')}:${env.YEMOT_SECRET || ''}:${ip}`);
+}
+
+/* ---------- חיבור אפליקציה לחשבון ---------- */
+
+// האפליקציה מגרילה verifier ושולחת לדפדפן רק את הגיבוב שלו (challenge). את המפתח מקבל רק מי שמחזיק ב-verifier
+const APP_MS = 90 * 24 * 60 * 60 * 1000; // חיבור שלא היה בשימוש 90 יום פג
+const APP_CODE_MS = 5 * 60 * 1000;
+const USER_CODE_MS = 10 * 60 * 1000;
+// בלי אותיות וספרות שמתבלבלות: I, O, 0, 1. יש כאן 32 תווים, ולכן ההגרלה שווה לכולם
+const USER_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+const toBase64Url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const challengeOf = async (verifier) => toBase64Url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+// שינוי סיסמה מבטל את כל החיבורים, כי הערך הזה כבר לא יתאים
+const passCheck = (user) => sha256(`app:${user.pass_hash}`);
+// שם מכשיר בלי תווי בקרה וכיוון, כדי שאי אפשר יהיה להטעות בתצוגה
+const cleanName = (value) => String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim();
+const deviceName = (value) => text(cleanName(value).slice(0, 60), 'שם המחשב', 1, 60);
+const userCodeHash = (value) => sha256(`user:${String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '')}`);
+
+function challengeInput(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value)) fail(400, 'בקשת החיבור לא תקינה. התחילו שוב מהיישום');
+  return value;
+}
+
+// המשתמש של מפתח אפליקציה. app_id מסמן שזה לא חיבור מהדפדפן
+async function appUser(env, request, hash) {
+  const now = Date.now();
+  const user = await one(env, `SELECT u.*, d.id AS app_id, d.pass_check AS app_pass, d.last_seen AS app_seen
+    FROM app_devices d JOIN users u ON u.id = d.user_id WHERE d.token_hash = ? AND d.last_seen > ?`, hash, now - APP_MS);
+  if (!user || user.app_pass !== await passCheck(user)) return null;
+  if (now - user.app_seen > 300000) await run(env, 'UPDATE app_devices SET last_seen = ?, ip = ? WHERE id = ?', now, clientIp(request), user.app_id);
+  return user;
+}
+
+// אישור של קוד שהוקלד, וגם בדיקה שלו לפני האישור. הניסיונות מוגבלים, כדי שאי אפשר יהיה לנחש קוד של אחר
+async function findUserCode(env, value, me, ip) {
+  await limit(env, `app-code:${me.id}`, 10, 10);
+  await limit(env, `app-code-ip:${await sha256(ip)}`, 30, 10);
+  return (await one(env, "SELECT * FROM app_codes WHERE code_hash = ? AND kind = 'user' AND user_id IS NULL AND expires_at > ?",
+    await userCodeHash(value), Date.now())) || fail(404, 'הקוד לא נמצא או שפג תוקפו. בדקו אותו, או בקשו ביישום קוד חדש');
+}
+
+async function appToken(env, body, ip) {
+  await limit(env, `app-token:${await sha256(ip)}`, 1200, 10);
+  const bad = 'הקוד לא תקין או שפג תוקפו. התחילו את ההתחברות מחדש';
+  const verifier = typeof body.verifier === 'string' && body.verifier.length >= 32 && body.verifier.length <= 200 ? body.verifier : fail(400, bad);
+  const typed = !!body.userCode;
+  const hash = typed ? await userCodeHash(body.userCode) : await sha256(`code:${String(body.code || '')}`);
+  if (typed) await limit(env, `app-poll:${hash}`, 400, 10);
+  const row = (await one(env, 'SELECT * FROM app_codes WHERE code_hash = ? AND kind = ? AND expires_at > ?', hash, typed ? 'user' : 'code', Date.now())) || fail(400, bad);
+  const matches = row.challenge === await challengeOf(verifier);
+  if (typed) {
+    // בלי ה-verifier הנכון לא מגלים כלום, וגם לא שורפים את הקוד
+    if (!matches) fail(400, bad);
+    if (!row.user_id) return { pending: true };
+  }
+  // חד-פעמי: רק מי שמחק את השורה ממשיך. קוד מהדפדפן נשרף גם בניסיון עם verifier שגוי
+  if (!(await run(env, 'DELETE FROM app_codes WHERE code_hash = ?', hash)).meta.changes || !matches) fail(400, bad);
+  const user = (await one(env, 'SELECT * FROM users WHERE id = ?', row.user_id)) || fail(400, bad);
+  if (isBlocked(user)) fail(403, blockMessage(user));
+  if (row.pass_check !== await passCheck(user)) fail(400, bad);
+  const info = (value, pattern) => (typeof value === 'string' && pattern.test(value) ? value : '');
+  const deviceId = info(body.deviceId, /^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$/).toUpperCase();
+  const token = randomHex(32);
+  const now = Date.now();
+  // אותה התקנה שמתחברת שוב מחליפה את החיבור הקודם שלה
+  await run(env, "DELETE FROM app_devices WHERE user_id = ? AND (last_seen <= ? OR (device_id != '' AND device_id = ?))", user.id, now - APP_MS, deviceId);
+  await run(env, `INSERT INTO app_devices (user_id, token_hash, name, device_id, version, platform, ip, pass_check, created_at, last_seen)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, user.id, await sha256(token), row.device, deviceId, info(body.version, /^[\w.+-]{1,20}$/),
+    info(body.platform, /^[\w .-]{1,20}$/), ip, row.pass_check, now, now);
+  return { token, user: publicUser(user) };
+}
+
+// נתיבי /api/app
+async function appRoute(env, { method, arg, sub, me, ip, readBody, needUser, needBrowser }) {
+  const now = Date.now();
+  // קודים שפג תוקפם, וגם חיבורים ישנים (עם כתובת ה-IP שלהם)
+  const purge = () => env.DB.batch([q(env, 'DELETE FROM app_codes WHERE expires_at <= ?', now), q(env, 'DELETE FROM app_devices WHERE last_seen <= ?', now - APP_MS)]);
+
+  if (method === 'POST' && arg === 'authorize') {
+    needBrowser();
+    const body = await readBody();
+    if (body.userCode) {
+      const row = await findUserCode(env, body.userCode, me, ip);
+      const done = await run(env, 'UPDATE app_codes SET user_id = ?, pass_check = ? WHERE code_hash = ? AND user_id IS NULL',
+        me.id, await passCheck(me), row.code_hash);
+      if (!done.meta.changes) fail(409, 'הקוד הזה כבר אושר');
+      return { ok: true, device: row.device };
+    }
+    const challenge = challengeInput(body.challenge);
+    const device = deviceName(body.device);
+    await limit(env, `app-auth:${me.id}`, 20, 10);
+    await purge();
+    const code = randomHex(32);
+    await run(env, "INSERT INTO app_codes (code_hash, kind, challenge, device, user_id, pass_check, expires_at) VALUES (?, 'code', ?, ?, ?, ?, ?)",
+      await sha256(`code:${code}`), challenge, device, me.id, await passCheck(me), now + APP_CODE_MS);
+    return { code };
+  }
+
+  if (method === 'POST' && arg === 'device' && sub === 'check') {
+    needBrowser();
+    const row = await findUserCode(env, (await readBody()).userCode, me, ip);
+    return { device: row.device };
+  }
+
+  if (method === 'POST' && arg === 'device' && !sub) {
+    const body = await readBody();
+    const challenge = challengeInput(body.challenge);
+    const device = deviceName(body.device);
+    await limit(env, `app-device:${await sha256(ip)}`, 30, 10);
+    await purge();
+    const userCode = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => USER_CODE_CHARS[b % USER_CODE_CHARS.length]).join('');
+    await run(env, "INSERT INTO app_codes (code_hash, kind, challenge, device, expires_at) VALUES (?, 'user', ?, ?, ?)",
+      await userCodeHash(userCode), challenge, device, now + USER_CODE_MS);
+    return { userCode, expiresIn: USER_CODE_MS / 1000 };
+  }
+
+  if (method === 'POST' && arg === 'token') return appToken(env, await readBody(), ip);
+
+  if (arg === 'devices') {
+    needUser();
+    const id = Number(sub) || 0;
+    const missing = () => fail(404, 'המכשיר לא נמצא');
+    if (method === 'GET' && !sub) {
+      const rows = await all(env, `SELECT id, name, device_id AS deviceId, version, platform, ip, created_at AS createdAt, last_seen AS lastSeen
+        FROM app_devices WHERE user_id = ? AND last_seen > ? AND pass_check = ? ORDER BY last_seen DESC, id DESC`,
+        me.id, now - APP_MS, await passCheck(me));
+      return { devices: rows.map((d) => ({ ...d, current: d.id === me.app_id })) };
+    }
+    if (method === 'PUT' && sub) {
+      const name = text(cleanName((await readBody()).name), 'שם המכשיר', 1, 60);
+      const done = await run(env, 'UPDATE app_devices SET name = ? WHERE id = ? AND user_id = ?', name, id, me.id);
+      return done.meta.changes ? { ok: true, name } : missing();
+    }
+    if (method === 'DELETE' && sub) {
+      const done = await run(env, 'DELETE FROM app_devices WHERE id = ? AND user_id = ?', id, me.id);
+      return done.meta.changes ? { ok: true } : missing();
+    }
+    if (method === 'DELETE') {
+      // גם אישורים שעוד לא נאספו מתבטלים
+      await run(env, 'DELETE FROM app_codes WHERE user_id = ?', me.id);
+      await run(env, 'DELETE FROM app_devices WHERE user_id = ?', me.id);
+      return { ok: true };
+    }
+  }
+
+  return fail(404, 'לא נמצא');
 }
 
 /* ---------- אימות טלפון ---------- */
@@ -1249,12 +1408,14 @@ async function route(env, request, url) {
   const needUser = () => me || fail(401, 'צריך להתחבר');
   const needStaff = () => { needUser(); if (!isStaff(me)) fail(403, 'רק לצוות הניהול'); };
   const needAdmin = () => { needUser(); if (!me.is_admin) fail(403, 'רק למנהל'); };
+  // פעולות שיוצרות דרך כניסה לחשבון מותרות רק מהדפדפן, כדי שמפתח של אפליקציה לא ישרוד ניתוק
+  const needBrowser = () => { needUser(); if (me.app_id) fail(403, 'את הפעולה הזאת אפשר לעשות רק מהדפדפן'); };
   const readBody = async () => {
     const raw = await request.text();
     if (raw.length > 40000) fail(413, 'הטקסט ארוך מדי');
     try { return JSON.parse(raw) || {}; } catch { return fail(400, 'בקשה לא תקינה'); }
   };
-  const ip = request.headers.get('CF-Connecting-IP') || 'local';
+  const ip = clientIp(request);
 
   if (method === 'POST' && section === 'register') {
     const body = await readBody();
@@ -1277,6 +1438,18 @@ async function route(env, request, url) {
     return startSession(env, user);
   }
 
+  // גם התנתקות של אפליקציה. מוחקים רק את החיבור של המפתח שנשלח
+  if (method === 'POST' && (section === 'logout' || (section === 'app' && arg === 'logout'))) {
+    const token = bearer(request);
+    if (token) {
+      const hash = await sha256(token);
+      await run(env, 'DELETE FROM app_devices WHERE token_hash = ?', hash);
+      if (section === 'logout') await run(env, 'DELETE FROM sessions WHERE token_hash = ?', hash);
+    }
+    return { ok: true };
+  }
+  if (section === 'app') return appRoute(env, { method, arg, sub, me, ip, readBody, needUser, needBrowser });
+
   if (method === 'GET' && section === 'signup') {
     return { phoneRequired: phoneRequired(env), callTo: phoneRequired(env) ? env.VERIFY_PHONE : null, googleClientId: env.GOOGLE_CLIENT_ID || null };
   }
@@ -1291,7 +1464,7 @@ async function route(env, request, url) {
     return startSession(env, user);
   }
   if (method === 'POST' && section === 'google' && arg === 'link') {
-    needUser();
+    needBrowser();
     await limit(env, `google-link:${me.id}`, 10, 15);
     const sub = await googleSub(env, (await readBody()).credential);
     if (await one(env, 'SELECT 1 AS x FROM users WHERE google_sub = ? AND id != ?', sub, me.id)) fail(409, 'חשבון הגוגל הזה כבר משויך למשתמש אחר');
@@ -1299,7 +1472,7 @@ async function route(env, request, url) {
     return { ok: true };
   }
   if (method === 'POST' && section === 'google' && arg === 'unlink') {
-    needUser();
+    needBrowser();
     await run(env, 'UPDATE users SET google_sub = NULL WHERE id = ?', me.id);
     return { ok: true };
   }
@@ -1311,12 +1484,6 @@ async function route(env, request, url) {
     if (!user || (await sha256(user.salt + key)) !== user.pass_hash) fail(401, 'שם משתמש או סיסמה שגויים');
     if (isBlocked(user)) fail(403, blockMessage(user));
     return startSession(env, user);
-  }
-
-  if (method === 'POST' && section === 'logout') {
-    const token = bearer(request);
-    if (token) await run(env, 'DELETE FROM sessions WHERE token_hash = ?', await sha256(token));
-    return { ok: true };
   }
 
   if (method === 'GET' && section === 'me') {
@@ -1499,6 +1666,8 @@ async function route(env, request, url) {
       await run(env, 'UPDATE users SET blocked = 1, blocked_until = ?, block_reason = ? WHERE id = ?',
         days ? Date.now() + days * DAY_MS : 0, String(body.reason || '').trim().slice(0, 300), target.id);
       await run(env, 'DELETE FROM sessions WHERE user_id = ?', target.id);
+      await run(env, 'DELETE FROM app_devices WHERE user_id = ?', target.id);
+      await run(env, 'DELETE FROM app_codes WHERE user_id = ?', target.id);
       return { blocked: true };
     }
     if (method === 'POST' && sub === 'role') {
