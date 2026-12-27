@@ -380,6 +380,21 @@ async function topicView(id) {
     likeButton.textContent = `${topic.liked ? '♥' : '♡'} לייק · ${topic.likes}`;
   };
   drawLike();
+  const dislikeButton = h('button', { type: 'button', title: 'דיסלייק', onclick: (e) => {
+    if (!requireLogin()) return;
+    act(e.currentTarget, async () => {
+      Object.assign(topic, await api(`topics/${topic.id}/dislike`, { method: 'POST' }));
+      drawLike(); drawDislike();
+    });
+  } });
+  const drawDislike = () => {
+    dislikeButton.className = `btn${topic.disliked ? ' disliked' : ''}`;
+    dislikeButton.setAttribute('aria-pressed', String(!!topic.disliked));
+    dislikeButton.textContent = `👎 דיסלייק · ${topic.dislikes || 0}`;
+  };
+  drawDislike();
+  // אחרי לייק גם כפתור הדיסלייק מתעדכן
+  likeButton.onclick = async (e) => { await likeTopic(topic, e.currentTarget, drawLike); drawDislike(); };
 
   const remove = (path, question, after) => h('button', {
     type: 'button', class: 'btn link',
@@ -441,7 +456,7 @@ async function topicView(id) {
       if (!requireLogin()) return;
       act(e.currentTarget, async () => {
         Object.assign(reply, await api(`replies/${reply.id}/like`, { method: 'POST' }));
-        draw();
+        draw(); drawDown();
       });
     } });
     const draw = () => {
@@ -449,8 +464,21 @@ async function topicView(id) {
       button.setAttribute('aria-pressed', String(!!reply.liked));
       button.textContent = `${reply.liked ? '♥' : '♡'} ${reply.likes || 0}`;
     };
+    const downButton = h('button', { type: 'button', title: 'דיסלייק', onclick: (e) => {
+      if (!requireLogin()) return;
+      act(e.currentTarget, async () => {
+        Object.assign(reply, await api(`replies/${reply.id}/dislike`, { method: 'POST' }));
+        draw(); drawDown();
+      });
+    } });
+    const drawDown = () => {
+      downButton.className = `btn link like-small${reply.disliked ? ' disliked' : ''}`;
+      downButton.setAttribute('aria-pressed', String(!!reply.disliked));
+      downButton.textContent = `👎 ${reply.dislikes || 0}`;
+    };
     draw();
-    return button;
+    drawDown();
+    return [button, downButton];
   };
 
   const parts = [
@@ -470,7 +498,7 @@ async function topicView(id) {
       richText(topic.body),
       topic.link ? h('p', null, h('a', { class: 'btn primary', href: topic.link, target: '_blank', rel: 'noopener noreferrer nofollow' }, 'לתוכנה'),
         h('span', { class: 'hint', dir: 'ltr', style: 'display:block' }, topic.link)) : null,
-      h('div', { class: 'actions' }, replyArrow(topic.author), likeButton,
+      h('div', { class: 'actions' }, replyArrow(topic.author), likeButton, dislikeButton,
         topic.type === 'idea' ? h('a', { class: 'btn', href: `#/new?type=dev&idea=${topic.id}` }, 'פיתחתי את זה') : null,
         state.user && (state.user.username === topic.author || state.user.isAdmin) ? h('a', { class: 'btn link', href: `#/edit/${topic.id}` }, 'עריכה') : null,
         report('topic', topic.id, topic.author),

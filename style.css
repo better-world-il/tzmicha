@@ -106,6 +106,7 @@ button.stat:hover { background: var(--blue-soft); }
 .tl-marker b { display: block; font-size: 14px; }
 .tl-marker small { color: var(--muted); }
 .timeline .viewers { margin-top: 16px; }
+.btn.disliked, .btn.like-small.disliked { color: #c92a2a; background: #fff0f0; border-color: #c92a2a; }
 .btn.like-small.liked { color: var(--blue); background: var(--blue-soft); }
 @media (max-width: 900px) {
   .topic-layout { grid-template-columns: minmax(0, 1fr); }
