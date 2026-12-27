@@ -30,6 +30,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS follows (follower_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (follower_id, user_id))`,
   `CREATE INDEX IF NOT EXISTS follows_user ON follows (user_id)`,
   `CREATE TABLE IF NOT EXISTS reply_likes (reply_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (reply_id, user_id))`,
+  `CREATE TABLE IF NOT EXISTS dislikes (topic_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (topic_id, user_id))`,
+  `CREATE TABLE IF NOT EXISTS reply_dislikes (reply_id INTEGER NOT NULL, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (reply_id, user_id))`,
   `CREATE TABLE IF NOT EXISTS rate (k TEXT NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE INDEX IF NOT EXISTS rate_k ON rate (k, created_at)`,
   `CREATE TABLE IF NOT EXISTS phone_codes (phone_hash TEXT PRIMARY KEY, code TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
@@ -53,7 +55,7 @@ const SCHEMA = [
 ];
 
 // עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
@@ -266,11 +268,13 @@ const TOPIC_COLUMNS = `t.id, t.type, t.title, t.tag, t.link, t.idea_id AS ideaId
   (SELECT COUNT(*) FROM likes l WHERE l.topic_id = t.id) AS likes,
   (SELECT COUNT(*) FROM replies r WHERE r.topic_id = t.id AND r.deleted = 0) AS replies,
   (SELECT COUNT(*) FROM topics d WHERE d.idea_id = t.id AND d.deleted = 0) AS developments,
-  EXISTS (SELECT 1 FROM likes l WHERE l.topic_id = t.id AND l.user_id = ?) AS liked`;
+  EXISTS (SELECT 1 FROM likes l WHERE l.topic_id = t.id AND l.user_id = ?) AS liked,
+  (SELECT COUNT(*) FROM dislikes d WHERE d.topic_id = t.id) AS dislikes,
+  EXISTS (SELECT 1 FROM dislikes d WHERE d.topic_id = t.id AND d.user_id = ?) AS disliked`;
 
 async function listTopics(env, params, me) {
   const where = ['t.deleted = 0'];
-  const args = [me ? me.id : 0];
+  const args = [me ? me.id : 0, me ? me.id : 0];
   const type = params.get('type');
   if (type === 'idea' || type === 'dev') { where.push('t.type = ?'); args.push(type); }
   if (params.get('user')) { where.push('u.username = ?'); args.push(params.get('user')); }
@@ -317,11 +321,13 @@ async function getTopic(env, id, me, countView) {
   const results = await env.DB.batch([
     ...(countView ? [q(env, 'UPDATE topics SET views = views + 1 WHERE id = ? AND deleted = 0', id)] : []),
     q(env, `SELECT ${TOPIC_COLUMNS}, t.body FROM topics t JOIN users u ON u.id = t.user_id
-      WHERE t.id = ? AND t.deleted = 0`, me ? me.id : 0, id),
+      WHERE t.id = ? AND t.deleted = 0`, me ? me.id : 0, me ? me.id : 0, id),
     q(env, `SELECT r.id, r.body, r.created_at AS createdAt, u.username AS author,
         (SELECT COUNT(*) FROM reply_likes l WHERE l.reply_id = r.id) AS likes,
-        EXISTS (SELECT 1 FROM reply_likes l WHERE l.reply_id = r.id AND l.user_id = ?) AS liked
-      FROM replies r JOIN users u ON u.id = r.user_id WHERE r.topic_id = ? AND r.deleted = 0 ORDER BY r.id LIMIT 500`, me ? me.id : 0, id),
+        EXISTS (SELECT 1 FROM reply_likes l WHERE l.reply_id = r.id AND l.user_id = ?) AS liked,
+        (SELECT COUNT(*) FROM reply_dislikes d WHERE d.reply_id = r.id) AS dislikes,
+        EXISTS (SELECT 1 FROM reply_dislikes d WHERE d.reply_id = r.id AND d.user_id = ?) AS disliked
+      FROM replies r JOIN users u ON u.id = r.user_id WHERE r.topic_id = ? AND r.deleted = 0 ORDER BY r.id LIMIT 500`, me ? me.id : 0, me ? me.id : 0, id),
     q(env, `SELECT t.id, t.title, t.link, u.username AS author FROM topics t JOIN users u ON u.id = t.user_id
       WHERE t.idea_id = ? AND t.deleted = 0 ORDER BY t.id`, id),
   ]);
@@ -380,11 +386,33 @@ async function toggleLike(env, id, me) {
   await limit(env, `like:${me.id}`, 120, 10);
   const removed = await run(env, 'DELETE FROM likes WHERE topic_id = ? AND user_id = ?', id, me.id);
   const liked = !removed.meta.changes;
-  if (liked) await run(env, 'INSERT OR IGNORE INTO likes (topic_id, user_id, created_at) VALUES (?, ?, ?)', id, me.id, Date.now());
+  if (liked) {
+    await run(env, 'INSERT OR IGNORE INTO likes (topic_id, user_id, created_at) VALUES (?, ?, ?)', id, me.id, Date.now());
+    await run(env, 'DELETE FROM dislikes WHERE topic_id = ? AND user_id = ?', id, me.id);
+  }
   await run(env, `DELETE FROM notifications WHERE type = 'like' AND actor_id = ? AND topic_id = ? AND is_read = 0`, me.id, id);
   if (liked) await notify(env, topic.user_id, me.id, 'like', id);
   const row = await one(env, 'SELECT COUNT(*) AS n FROM likes WHERE topic_id = ?', id);
-  return { liked, likes: row.n };
+  const down = await one(env, 'SELECT COUNT(*) AS n, COALESCE(MAX(user_id = ?), 0) AS mine FROM dislikes WHERE topic_id = ?', me.id, id);
+  return { liked, likes: row.n, disliked: down.mine, dislikes: down.n };
+}
+
+// דיסלייק לנושא או לתגובה. לא שולח התראה ולא משפיע על המוניטין
+async function toggleDislike(env, kind, id, me) {
+  if (kind === 'topic') await findTopic(env, id);
+  else if (!(await one(env, 'SELECT 1 AS x FROM replies r JOIN topics t ON t.id = r.topic_id WHERE r.id = ? AND r.deleted = 0 AND t.deleted = 0', id))) fail(404, 'התגובה לא נמצאה');
+  await limit(env, `like:${me.id}`, 120, 10);
+  const [down, up, key] = kind === 'topic' ? ['dislikes', 'likes', 'topic_id'] : ['reply_dislikes', 'reply_likes', 'reply_id'];
+  const removed = await run(env, `DELETE FROM ${down} WHERE ${key} = ? AND user_id = ?`, id, me.id);
+  const disliked = !removed.meta.changes;
+  if (disliked) {
+    await run(env, `INSERT OR IGNORE INTO ${down} (${key}, user_id, created_at) VALUES (?, ?, ?)`, id, me.id, Date.now());
+    await run(env, `DELETE FROM ${up} WHERE ${key} = ? AND user_id = ?`, id, me.id);
+    if (kind === 'topic') await run(env, `DELETE FROM notifications WHERE type = 'like' AND actor_id = ? AND topic_id = ? AND is_read = 0`, me.id, id);
+  }
+  const likes = await one(env, `SELECT COUNT(*) AS n, COALESCE(MAX(user_id = ?), 0) AS mine FROM ${up} WHERE ${key} = ?`, me.id, id);
+  const dislikes = await one(env, `SELECT COUNT(*) AS n FROM ${down} WHERE ${key} = ?`, id);
+  return { liked: likes.mine, likes: likes.n, disliked, dislikes: dislikes.n };
 }
 
 async function addReply(env, id, body, me) {
@@ -830,7 +858,9 @@ async function toggleReplyLike(env, id, me) {
   const removed = await run(env, 'DELETE FROM reply_likes WHERE reply_id = ? AND user_id = ?', id, me.id);
   const liked = !removed.meta.changes;
   if (liked) await run(env, 'INSERT OR IGNORE INTO reply_likes (reply_id, user_id, created_at) VALUES (?, ?, ?)', id, me.id, Date.now());
-  return { liked, likes: (await one(env, 'SELECT COUNT(*) AS n FROM reply_likes WHERE reply_id = ?', id)).n };
+  if (liked) await run(env, 'DELETE FROM reply_dislikes WHERE reply_id = ? AND user_id = ?', id, me.id);
+  const down = await one(env, 'SELECT COUNT(*) AS n, COALESCE(MAX(user_id = ?), 0) AS mine FROM reply_dislikes WHERE reply_id = ?', me.id, id);
+  return { liked, likes: (await one(env, 'SELECT COUNT(*) AS n FROM reply_likes WHERE reply_id = ?', id)).n, disliked: down.mine, dislikes: down.n };
 }
 
 // תמונה שממתינה לאישור מנהל או נמחקה לא מופיעה ברשימה
@@ -1098,6 +1128,7 @@ async function route(env, request, url) {
     if (method === 'GET' && !sub) return getTopic(env, id, me, url.searchParams.get('view') === '1');
     needUser();
     if (method === 'POST' && sub === 'like') return toggleLike(env, id, me);
+    if (method === 'POST' && sub === 'dislike') return toggleDislike(env, 'topic', id, me);
     if (method === 'POST' && sub === 'replies') return addReply(env, id, await readBody(), me);
     if (method === 'POST' && (sub === 'pin' || sub === 'lock')) {
       needStaff();
@@ -1126,6 +1157,7 @@ async function route(env, request, url) {
   }
 
   if (section === 'replies' && method === 'POST' && sub === 'like') { needUser(); return toggleReplyLike(env, id, me); }
+  if (section === 'replies' && method === 'POST' && sub === 'dislike') { needUser(); return toggleDislike(env, 'reply', id, me); }
   if (section === 'replies' && method === 'DELETE') {
     needUser();
     const reply = (await one(env, 'SELECT * FROM replies WHERE id = ? AND deleted = 0', id)) || fail(404, 'התגובה לא נמצאה');
