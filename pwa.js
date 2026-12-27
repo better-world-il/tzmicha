@@ -4,6 +4,11 @@
     navigator.serviceWorker.register('/tzmicha/sw.js', { scope: '/tzmicha/' }).catch(() => {});
   }
 
+  // בווינדוס מורידים את אפליקציית המחשב. בתוך האפליקציה עצמה אין כפתור
+  const SETUP = 'https://github.com/better-world-il/tzmicha/releases/download/app-v3.0.0/BeitHayotzer-Setup.exe';
+  const inApp = /Electron/i.test(navigator.userAgent);
+  const windows = /Windows/i.test(navigator.userAgent);
+
   const installed = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
   let offer = null; // הבקשה שהדפדפן שלח. אפשר להשתמש בה פעם אחת
   let box = null;
@@ -15,16 +20,21 @@
 
   function show() {
     if (!box) {
-      const button = document.createElement('button');
-      button.type = 'button';
+      const button = document.createElement(windows ? 'a' : 'button');
       button.className = 'btn';
-      button.textContent = 'התקנה כאפליקציה';
-      button.addEventListener('click', async () => {
-        const request = offer;
-        if (!request) return;
-        hide();
-        request.prompt();
-      });
+      if (windows) {
+        button.href = SETUP;
+        button.textContent = 'הורדת האפליקציה למחשב';
+      } else {
+        button.type = 'button';
+        button.textContent = 'התקנה כאפליקציה';
+        button.addEventListener('click', () => {
+          const request = offer;
+          if (!request) return;
+          hide();
+          request.prompt();
+        });
+      }
       box = document.createElement('div');
       box.id = 'install';
       box.style.cssText = 'text-align: center; margin: -8px 0 14px;';
@@ -38,10 +48,11 @@
   }
 
   addEventListener('beforeinstallprompt', (event) => {
-    if (installed()) return;
+    if (installed() || windows || inApp) return;
     event.preventDefault();
     offer = event;
     show();
   });
-  addEventListener('appinstalled', hide);
+  addEventListener('appinstalled', () => { if (!windows) hide(); });
+  if (windows && !inApp) show();
 })();
