@@ -319,6 +319,18 @@ div.folded, article.folded:not(.post) { border: 1px dashed var(--line-strong); b
 .item.mini:disabled { opacity: .45; cursor: default; }
 @media (max-width: 900px) { .display-tools { margin-top: 0; padding-top: 0; } }
 
+/* אפליקציות ומכשירים מחוברים, ואישור חיבור */
+.device { display: flex; gap: 14px; align-items: flex-start; }
+.device > svg.icon { width: 34px; height: 34px; color: var(--blue); }
+.device .content { flex: 1; min-width: 0; }
+.device h3 { margin: 0; font-size: 1.1333rem; }
+.device h3 .tag { margin-inline-start: 8px; }
+.device dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 14px; margin: 10px 0; }
+.device dt { color: var(--muted); }
+.device dd { margin: 0; overflow-wrap: anywhere; }
+.app-connect { max-width: 520px; margin: 0 auto; overflow-wrap: anywhere; }
+.app-connect input[name=userCode] { text-align: center; text-transform: uppercase; letter-spacing: .2em; font-size: 1.3rem; }
+
 /* סגור בשבת ובחג */
 #closed { position: fixed; inset: 0; z-index: 100; background: var(--side); display: flex; padding: 16px; overflow-y: auto; }
 html.site-closed { overflow: hidden; }

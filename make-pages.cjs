@@ -7,18 +7,23 @@ const PAGES = {
   rules: ['חוקי הפורום · בית היוצר', 'תקנון בית היוצר: הכללים לכתיבה ולפרסום בפורום.'],
   users: ['משתמשים · בית היוצר', 'בעלי הרעיונות והמפתחים של בית היוצר.'],
   login: ['כניסה והרשמה · בית היוצר', 'כניסה לחשבון או הרשמה לבית היוצר.'],
+  'app-authorize': ['חיבור אפליקציה · בית היוצר', 'חיבור אפליקציית הפורום לחשבון.'],
 };
+// דפים שלא מיועדים לגוגל
+const UNLISTED = ['app-authorize'];
 const home = fs.readFileSync('index.html', 'utf8');
 for (const [name, [title, description]] of Object.entries(PAGES)) {
-  fs.writeFileSync(`${name}.html`, home
+  let page = home
     .replace(/<title>.*?<\/title>/, () => `<title>${title}</title>`)
     .replace(/(<meta name="description" content=")[^"]*/, (m, start) => start + description)
-    .replace(/(<link rel="canonical" href=")[^"]*/, (m, start) => start + SITE + name));
+    .replace(/(<link rel="canonical" href=")[^"]*/, (m, start) => start + SITE + name);
+  if (UNLISTED.includes(name)) page = page.replace(/<link rel="canonical"[^>]*>/, '<meta name="robots" content="noindex">');
+  fs.writeFileSync(`${name}.html`, page);
 }
 // 404.html מציג את שאר הדפים (נושאים ופרופילים), ולכן בלי "כתובת ראשית" שתפנה לדף הבית
 fs.writeFileSync('404.html', home.replace(/[ \t]*<link rel="canonical"[^>]*>\r?\n/, ''));
 fs.writeFileSync('sitemap.xml', '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-  + ['', ...Object.keys(PAGES)].map((p) => `  <url><loc>${SITE}${p}</loc></url>\n`).join('') + '</urlset>\n');
+  + ['', ...Object.keys(PAGES).filter((name) => !UNLISTED.includes(name))].map((p) => `  <url><loc>${SITE}${p}</loc></url>\n`).join('') + '</urlset>\n');
 
 // ---- דפי נושאים לגוגל ----
 // node make-pages.cjs --site <תיקייה>  בונה עותק של האתר עם דף לכל נושא.

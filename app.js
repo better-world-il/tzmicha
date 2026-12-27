@@ -70,6 +70,8 @@ const ICONS = {
   shield: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',
   bookmark: 'M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z',
   trophy: 'M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0zM7 6H4v1a3 3 0 0 0 3 3M17 6h3v1a3 3 0 0 1-3 3',
+  monitor: 'M4 4h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM8 20h8M12 16v4',
+  windows: 'M3 5.5l8-1.2V11H3zM13 4l8-1.2V11h-8zM3 13h8v6.7L3 18.5zM13 13h8v8.2L13 20z',
   logout: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
 };
 
@@ -501,6 +503,7 @@ const MY_TABS = [
   ['mine', 'הנושאים שלי', 'עדיין לא פתחתם נושאים'],
   ['saved', 'שמורים', 'עדיין לא שמרתם נושאים. כפתור "שמירה" נמצא בראש כל נושא'],
   ['followed', 'במעקב', 'עדיין אין נושאים במעקב. כפתור "מעקב" נמצא בראש כל נושא'],
+  ['apps', 'החיבורים שלי', 'אין כרגע מכשירים מחוברים'],
 ];
 
 async function myView(tab, params) {
@@ -508,10 +511,14 @@ async function myView(tab, params) {
   const [name, , empty] = MY_TABS.find(([key]) => key === tab) || MY_TABS[0];
   const page = Number(params.get('page')) || 0;
   const href = (key) => (key === 'mine' ? '#/my' : `#/my/${key}`);
-  const data = await api(`topics?${name}=1&sort=${name === 'mine' ? 'new' : 'active'}&page=${page}`);
-  return [
+  const head = [
     h('h1', null, 'האזור שלי'),
     h('nav', { class: 'admin-tabs' }, MY_TABS.map(([key, label]) => h('a', { href: href(key), class: key === name ? 'active' : null }, label))),
+  ];
+  if (name === 'apps') return [...head, ...await devicesView(empty)];
+  const data = await api(`topics?${name}=1&sort=${name === 'mine' ? 'new' : 'active'}&page=${page}`);
+  return [
+    ...head,
     data.topics.length ? data.topics.map(listRow) : h('div', { class: 'empty' }, empty),
     pager(page, data.more, (n) => { navigate(hashFor(href(name).slice(2), { page: n || '' })); }),
   ];
@@ -1242,10 +1249,139 @@ async function rulesView() {
   return [h('h1', null, 'חוקי הפורום'), h('div', { class: 'box' }, rulesList(rules))];
 }
 
+/* ---------- אפליקציות ומכשירים מחוברים ---------- */
+
+const PLATFORMS = { win32: 'Windows', windows: 'Windows', darwin: 'macOS', macos: 'macOS', linux: 'Linux', android: 'Android' };
+const platformName = (platform) => PLATFORMS[String(platform).toLowerCase()] || platform;
+
+async function devicesView(empty) {
+  const { devices } = await api('app/devices');
+  // אחרי ניתוק של המכשיר שבו אתם נמצאים, יוצאים גם מהאתר
+  const after = (current) => (current ? logout() : render());
+
+  const rename = (device) => {
+    const dialog = openDialog('שינוי שם המכשיר', dialogForm(
+      [h('label', null, 'שם המכשיר', h('input', { name: 'name', required: true, maxlength: 60, value: device.name }))],
+      'שמירה', async ({ name }) => {
+        await api(`app/devices/${device.id}`, { method: 'PUT', body: { name } });
+        dialog.close();
+        await render();
+      }));
+  };
+
+  const card = (device) => {
+    const platform = platformName(device.platform);
+    const fact = (label, value, ltr) => (value ? [h('dt', null, label), h('dd', null, ltr ? h('bdi', { dir: 'ltr' }, value) : value)] : []);
+    return h('article', { class: 'box device' },
+      icon(platform === 'Windows' ? 'windows' : 'monitor'),
+      h('div', { class: 'content' },
+        h('h3', null, 'בית היוצר', device.current ? h('span', { class: 'tag done' }, 'המכשיר הזה') : null),
+        h('div', null, h('bdi', null, device.name), platform ? ` (${platform})` : ''),
+        h('dl', null,
+          fact('מזהה מכשיר', device.deviceId, true),
+          fact('גרסה', device.version, true),
+          fact('חובר', ago(device.createdAt)),
+          fact('פעילות אחרונה', ago(device.lastSeen)),
+          fact('כתובת IP', device.ip, true),
+          fact('התראות', 'מגיעות למחשב כל עוד היישום פועל')),
+        h('div', { class: 'actions' },
+          h('button', { type: 'button', class: 'btn', onclick: () => rename(device) }, 'שינוי שם'),
+          h('button', { type: 'button', class: 'btn', onclick: (e) => {
+            if (!confirm(`לנתק את "${device.name}"? המכשיר ייצא מהחשבון מיד.`)) return;
+            act(e.currentTarget, async () => {
+              await api(`app/devices/${device.id}`, { method: 'DELETE' });
+              await after(device.current);
+            });
+          } }, 'ניתוק'))));
+  };
+
+  return [
+    h('h2', null, 'אפליקציות ומכשירים מחוברים'),
+    h('p', { class: 'hint' }, 'המכשירים שבהם אפליקציית הפורום מחוברת לחשבון. ניתוק מכשיר מוציא אותו מהחשבון מיד.'),
+    ...(devices.length ? [
+      ...devices.map(card),
+      h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn', onclick: (e) => {
+        if (!confirm('לנתק את כל המכשירים? כל אחד מהם ייצא מהחשבון מיד.')) return;
+        act(e.currentTarget, async () => {
+          await api('app/devices', { method: 'DELETE' });
+          await after(devices.some((d) => d.current));
+        });
+      } }, 'ניתוק כל המכשירים')),
+    ] : [h('div', { class: 'empty' }, empty)]),
+  ];
+}
+
+/* ---------- אישור חיבור של אפליקציה ---------- */
+
+// כתובת החזרה קבועה כאן, ולעולם לא נלקחת מהכתובת של הדף
+const APP_CALLBACK = 'beithayotzer://auth';
+const APP_ACCESS = ['לקרוא ולפרסם נושאים ותגובות בשמכם', 'לקרוא ולשלוח הודעות פרטיות', 'לקבל את ההתראות שלכם',
+  'לסמן לייקים, לעקוב ולשמור', 'לשנות את הפרופיל שלכם'];
+
+function appAuthorizeView(params) {
+  const title = h('h1', null, 'חיבור אפליקציה לחשבון');
+  // לא בתוך מסגרת של אתר אחר, כדי שאי אפשר יהיה להסתיר את הכפתור ולגרום ללחוץ עליו
+  if (window.top !== window.self) return [title, h('div', { class: 'box warning' }, 'אי אפשר לאשר חיבור מתוך אתר אחר. פתחו את הדף ישירות.')];
+  if (!requireLogin()) return [];
+
+  const page = h('div', { class: 'app-connect' });
+  const show = (...parts) => page.replaceChildren(title, ...parts.flat().filter(Boolean));
+  const cancelled = () => show(h('div', { class: 'box' }, 'החיבור בוטל. לא אושר שום דבר, ואפשר לסגור את הדף.'));
+
+  // כלום לא מאושר בלי לחיצה על הכפתור
+  const ask = (device, approve) => show(
+    h('div', { class: 'box' },
+      h('p', null, 'המכשיר: ', h('b', null, h('bdi', null, device))),
+      h('p', null, 'החשבון: ', h('b', null, state.user.username)),
+      h('b', null, 'מה היישום יוכל לעשות:'),
+      h('ul', null, [...APP_ACCESS, ...(isStaff() ? ['לבצע פעולות ניהול, כי אתם בצוות הפורום'] : [])].map((line) => h('li', null, line))),
+      h('p', { class: 'hint' }, 'אפשר לנתק את המכשיר בכל רגע, בלשונית "החיבורים שלי" שב"האזור שלי".')),
+    h('div', { class: 'box warning', role: 'alert' }, h('b', null, 'שימו לב: '),
+      'אשרו רק אם התחלתם את ההתחברות בעצמכם, עכשיו, במכשיר שלכם. אם קיבלתם קישור או קוד מאדם אחר, לחצו "ביטול".'),
+    h('div', { class: 'actions' },
+      h('button', { type: 'button', class: 'btn primary', onclick: (e) => act(e.currentTarget, approve) }, 'אישור וחיבור'),
+      h('button', { type: 'button', class: 'btn', onclick: cancelled }, 'ביטול')));
+
+  const challenge = params.get('challenge');
+  if (challenge !== null) {
+    const device = (params.get('device') || '').replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+    if (!/^[A-Za-z0-9_-]{43}$/.test(challenge) || !device) {
+      show(h('div', { class: 'box error' }, 'בקשת החיבור לא תקינה. התחילו שוב מהיישום.'));
+    } else {
+      ask(device, async () => {
+        const { code } = await api('app/authorize', { method: 'POST', body: { challenge, device } });
+        const back = `${APP_CALLBACK}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(params.get('state') || '')}`;
+        show(h('div', { class: 'box done' }, h('b', null, 'חוזרים ליישום'),
+          h('p', null, 'אם היישום לא נפתח מעצמו, לחצו על הכפתור. האישור תקף ל-5 דקות.'),
+          h('div', { class: 'actions' }, h('a', { class: 'btn primary', href: back }, 'פתיחת היישום'))));
+        location.href = back;
+      });
+    }
+    return [page];
+  }
+
+  // חיבור ממכשיר אחר: מקלידים כאן את הקוד שמוצג ביישום
+  const input = h('input', { name: 'userCode', required: true, maxlength: 12, dir: 'ltr', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false' });
+  show(h('p', null, 'מקלידים כאן את הקוד בן 8 התווים שמוצג ביישום.'),
+    h('div', { class: 'box warning' }, 'אל תקלידו קוד ששלח לכם אדם אחר. מי שקיבל אישור נכנס לחשבון שלכם.'),
+    h('form', { class: 'stack', onsubmit: (e) => {
+      e.preventDefault();
+      act(e.submitter, async () => {
+        const userCode = input.value.trim();
+        const { device } = await api('app/device/check', { method: 'POST', body: { userCode } });
+        ask(device, async () => {
+          await api('app/authorize', { method: 'POST', body: { userCode } });
+          show(h('div', { class: 'box done' }, h('b', null, 'המכשיר חובר'), h('p', null, 'אפשר לחזור ליישום. הוא ייכנס לחשבון בעוד כמה שניות.')));
+        });
+      });
+    } }, h('label', null, 'הקוד', input), h('button', { class: 'btn primary' }, 'המשך')));
+  return [page];
+}
+
 /* ---------- ניתוב ---------- */
 
 // כותרות הדפים, כמו בקבצים ש-make-pages.cjs יוצר
-const PAGE_TITLES = { "": "בית היוצר - פורום רעיונות לתוכנות", dev: "פיתוחים שפותחו · בית היוצר", rules: "חוקי הפורום · בית היוצר", users: "משתמשים · בית היוצר", login: "כניסה והרשמה · בית היוצר", my: "האזור שלי · בית היוצר", leaders: "טבלת מובילים · בית היוצר" };
+const PAGE_TITLES = { "": "בית היוצר - פורום רעיונות לתוכנות", dev: "פיתוחים שפותחו · בית היוצר", rules: "חוקי הפורום · בית היוצר", users: "משתמשים · בית היוצר", login: "כניסה והרשמה · בית היוצר", my: "האזור שלי · בית היוצר", leaders: "טבלת מובילים · בית היוצר", 'app-authorize': "חיבור אפליקציה · בית היוצר" };
 
 async function render() {
   const current = ++renderId;
@@ -1282,6 +1418,7 @@ async function render() {
       rules: rulesView,
       my: () => myView(arg, params),
       leaders: leadersView,
+      'app-authorize': () => appAuthorizeView(params),
       admin: () => adminView(arg, params),
     };
     const content = await (views[page] || views.ideas)();
