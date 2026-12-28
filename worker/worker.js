@@ -71,7 +71,7 @@ const SCHEMA = [
 ];
 
 // עמודות שנוספו אחרי ההתקנה הראשונה. כשמשנים את מבנה המסד, מעלים את המספר.
-const SCHEMA_VERSION = 13;
+const SCHEMA_VERSION = 14;
 const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN is_mod INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN blocked_until INTEGER NOT NULL DEFAULT 0',
@@ -89,6 +89,9 @@ const MIGRATIONS = [
   'ALTER TABLE users ADD COLUMN views INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE users ADD COLUMN last_seen INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE topics ADD COLUMN solved_reply INTEGER',
+  // סוג תגובה בנושא של תוכנה: '' רגילה, update עדכון גרסה, bug תקלה, fixed תקלה שתוקנה
+  "ALTER TABLE replies ADD COLUMN kind TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE users ADD COLUMN skills TEXT NOT NULL DEFAULT ''",
 ];
 
 const TAGS = ['אתר', 'אפליקציה', 'תוכנה למחשב', 'תוסף', 'אחר'];
@@ -493,13 +496,18 @@ async function listTopics(env, params, me) {
     const needle = lowerAscii(search);
     args.push(needle, needle, needle);
   }
-  if (params.get('open') === '1') where.push('NOT EXISTS (SELECT 1 FROM topics d WHERE d.idea_id = t.id AND d.deleted = 0)');
+  const developed = 'EXISTS (SELECT 1 FROM topics d WHERE d.idea_id = t.id AND d.deleted = 0)';
+  const claimed = 'EXISTS (SELECT 1 FROM claims c WHERE c.topic_id = t.id)';
+  const stage = { 1: `NOT ${developed}`, working: `NOT ${developed} AND ${claimed}`, done: developed }[params.get('open')];
+  if (stage) where.push(stage);
+  // הקטלוג צריך גם את תוכן הנושא, בשביל התמונה והתיאור
+  const catalog = params.get('catalog') === '1' && type === 'dev';
   const order = { new: 't.created_at DESC', likes: 'likes DESC, t.created_at DESC', active: 't.last_activity DESC', hot: hotOrder(Date.now()) }[params.get('sort')]
     || 't.last_activity DESC';
   const page = Math.max(0, parseInt(params.get('page'), 10) || 0);
   // נושאים נעוצים בראש הרשימות, לא בחיפוש, לא בדף של משתמש ולא ברשימות אישיות
   const pinned = !search && !params.get('user') && !personal.length ? 't.pinned DESC, ' : '';
-  const rows = await all(env, `SELECT ${LIST_COLUMNS}
+  const rows = await all(env, `SELECT ${LIST_COLUMNS}${catalog ? ', substr(t.body, 1, 2000) AS body' : ''}
     FROM topics t JOIN users u ON u.id = t.user_id WHERE ${where.join(' AND ')} ORDER BY ${pinned}${order}, t.id DESC LIMIT ? OFFSET ?`,
     ...args, PAGE_SIZE + 1, page * PAGE_SIZE);
   return { topics: rows.slice(0, PAGE_SIZE), more: rows.length > PAGE_SIZE };
@@ -528,7 +536,7 @@ async function getTopic(env, id, me, countView) {
     ...(countView ? [q(env, 'UPDATE topics SET views = views + 1 WHERE id = ? AND deleted = 0', id)] : []),
     q(env, `SELECT ${TOPIC_COLUMNS}, t.body FROM topics t JOIN users u ON u.id = t.user_id
       WHERE t.id = ? AND t.deleted = 0`, ...columnArgs(me), id),
-    q(env, `SELECT r.id, r.body, r.created_at AS createdAt, u.username AS author,
+    q(env, `SELECT r.id, r.body, r.kind, r.created_at AS createdAt, u.username AS author,
         (SELECT COUNT(*) FROM reply_likes l WHERE l.reply_id = r.id) AS likes,
         EXISTS (SELECT 1 FROM reply_likes l WHERE l.reply_id = r.id AND l.user_id = ?) AS liked,
         (SELECT COUNT(*) FROM reply_dislikes d WHERE d.reply_id = r.id) AS dislikes,
@@ -630,16 +638,19 @@ async function addReply(env, id, body, me, origin) {
   const content = text(body.body, 'תגובה', 1, 4000);
   const [topic] = await Promise.all([findTopic(env, id), checkWords(env, content)]);
   if (topic.locked && !isStaff(me)) fail(403, 'הנושא נעול לתגובות');
+  const kind = body.kind === 'update' || body.kind === 'bug' ? body.kind : '';
+  if (kind && topic.type !== 'dev') fail(400, 'אפשר לסמן כך רק בנושא של תוכנה');
+  if (kind === 'update' && topic.user_id !== me.id) fail(403, 'עדכון גרסה מפרסם רק בעל התוכנה');
   await limit(env, `reply:${me.id}`, 30, 10);
   const reasons = await inspectPost(env, me, content, origin);
-  return reasons.length ? hold(env, 'reply', me, { topicId: id, content }, reasons) : publishReply(env, topic, content, me.id);
+  return reasons.length ? hold(env, 'reply', me, { topicId: id, content, kind }, reasons) : publishReply(env, topic, content, me.id, kind);
 }
 
-async function publishReply(env, topic, content, userId) {
+async function publishReply(env, topic, content, userId, kind = '') {
   const id = topic.id;
   const now = Date.now();
   await env.DB.batch([
-    q(env, 'INSERT INTO replies (topic_id, user_id, body, created_at) VALUES (?, ?, ?, ?)', id, userId, content, now),
+    q(env, 'INSERT INTO replies (topic_id, user_id, body, kind, created_at) VALUES (?, ?, ?, ?, ?)', id, userId, content, kind, now),
     q(env, 'UPDATE topics SET last_activity = ? WHERE id = ?', now, id),
     // בלי התראה למי שמגיב בנושא של עצמו
     ...(topic.user_id === userId ? [] : [q(env, "INSERT INTO notifications (user_id, actor_id, type, topic_id, created_at) VALUES (?, ?, 'reply', ?, ?)",
@@ -727,6 +738,18 @@ async function solveTopic(env, id, body, me) {
   await run(env, "DELETE FROM notifications WHERE type = 'solved' AND topic_id = ? AND is_read = 0", id);
   if (reply) await notify(env, reply.user_id, me.id, 'solved', id);
   return { solvedReply: replyId };
+}
+
+// תקלה שדווחה: בעל התוכנה או הצוות מסמנים שתוקנה, או מבטלים
+async function toggleFixed(env, id, me) {
+  const reply = (await one(env, `SELECT r.kind, t.user_id AS owner FROM replies r JOIN topics t ON t.id = r.topic_id
+    WHERE r.id = ? AND r.deleted = 0 AND t.deleted = 0`, id)) || fail(404, 'התגובה לא נמצאה');
+  if (reply.kind !== 'bug' && reply.kind !== 'fixed') fail(400, 'זו לא תגובה של דיווח תקלה');
+  if (reply.owner !== me.id && !isStaff(me)) fail(403, 'רק בעל התוכנה או הצוות יכולים לסמן');
+  await limit(env, `mark:${me.id}`, 120, 10);
+  const kind = reply.kind === 'bug' ? 'fixed' : 'bug';
+  await run(env, 'UPDATE replies SET kind = ? WHERE id = ?', kind, id);
+  return { kind };
 }
 
 /* ---------- עמוד הבית: רעיון השבוע, נושאים דומים, אקראי ומובילים ---------- */
@@ -999,7 +1022,7 @@ async function handlePending(env, body, me) {
   if (body.action === 'approve') {
     let topicId = data.topicId;
     if (row.kind === 'topic') topicId = (await publishTopic(env, data, row.user_id)).id;
-    if (row.kind === 'reply') await publishReply(env, await findTopic(env, topicId), data.content, row.user_id);
+    if (row.kind === 'reply') await publishReply(env, await findTopic(env, topicId), data.content, row.user_id, data.kind);
     if (row.kind === 'edit') { await findTopic(env, topicId); await publishEdit(env, data); }
     if (row.kind === 'message') {
       await run(env, 'INSERT INTO messages (from_id, to_id, body, created_at) VALUES (?, ?, ?, ?)', row.user_id, data.toId, data.content, Date.now());
@@ -1271,7 +1294,7 @@ async function setAvatar(env, me, name) {
 
 async function userProfile(env, u, me, countView) {
   if (countView && (!me || me.id !== u.id)) await run(env, 'UPDATE users SET views = views + 1 WHERE id = ?', u.id);
-  const row = await one(env, `SELECT u.views, u.about, u.last_seen AS lastSeen,
+  const row = await one(env, `SELECT u.views, u.about, u.skills, u.last_seen AS lastSeen,
     (SELECT p.name FROM uploads p WHERE p.name = u.cover AND p.user_id = u.id AND p.held = 0) AS cover,
     (SELECT COUNT(*) FROM topics t WHERE t.user_id = u.id AND t.deleted = 0) AS topics,
     (SELECT COUNT(*) FROM replies r JOIN topics t ON t.id = r.topic_id WHERE r.user_id = u.id AND r.deleted = 0 AND t.deleted = 0) AS replies,
@@ -1310,6 +1333,18 @@ async function setProfile(env, me, body, origin) {
       if (reasons.length) fail(400, `הטקסט לא נשמר: ${reasons.join(', ')}`);
     }
     await run(env, 'UPDATE users SET about = ? WHERE id = ?', about, me.id);
+  }
+  if (typeof body.skills === 'string') {
+    // רשימה מופרדת בפסיקים, בלי כפילויות, עד 8 כישורים
+    const skills = [...new Set(body.skills.split(/[,\n]/).map((s) => s.trim().slice(0, 30)).filter(Boolean))].slice(0, 8).join(', ');
+    if (skills) {
+      await limit(env, `skills:${me.id}`, 10, 60);
+      await checkWords(env, skills);
+      if (!isStaff(me) && hasLink(env, skills, origin)) fail(400, 'אי אפשר להוסיף קישורים לכישורים');
+      const reasons = await inspectText(env, skills);
+      if (reasons.length) fail(400, `הכישורים לא נשמרו: ${reasons.join(', ')}`);
+    }
+    await run(env, 'UPDATE users SET skills = ? WHERE id = ?', skills, me.id);
   }
   if (typeof body.cover === 'string') {
     if (!body.cover) {
@@ -1604,6 +1639,7 @@ async function route(env, request, url) {
     }
   }
 
+  if (section === 'replies' && method === 'POST' && sub === 'fixed') { needUser(); return toggleFixed(env, id, me); }
   if (section === 'replies' && method === 'POST' && sub === 'like') { needUser(); return toggleReplyLike(env, id, me); }
   if (section === 'replies' && method === 'POST' && sub === 'dislike') { needUser(); return toggleDislike(env, 'reply', id, me); }
   if (section === 'replies' && method === 'DELETE') {
