@@ -439,3 +439,28 @@ html.dark .box.week { border-color: #6d5a1e; background: #2a2413; }
   .table { font-size: 0.8rem; }
   .table th, .table td { padding: 7px 5px; }
 }
+
+/* שלבי רעיון */
+.stages { display: flex; gap: 6px; list-style: none; margin: 8px 0 12px; padding: 0; }
+.stages li { flex: 1; text-align: center; font-size: .85rem; color: var(--muted, #6b7280); border-top: 4px solid var(--line); padding-top: 6px; }
+.stages li.past { border-top-color: #7fce9a; }
+.stages li.now { border-top-color: var(--blue); color: var(--text); font-weight: 700; }
+
+/* יומן עדכונים ותקלות */
+.dev-log { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.dev-log .log-line { text-align: start; overflow-wrap: anywhere; }
+.kind-select { align-self: flex-start; }
+.template-button { align-self: flex-start; }
+.skills .tag { margin-top: 6px; }
+
+/* קטלוג */
+.catalog { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; }
+.app-card { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); box-shadow: var(--shadow); overflow: hidden; }
+.app-card:hover { border-color: var(--line-strong); box-shadow: var(--shadow-hover); }
+.app-card .shot { display: grid; place-items: center; aspect-ratio: 16 / 9; background: linear-gradient(135deg, #3f51b5, #2196f3); color: #fff; font-size: 2.6rem; font-weight: 700; text-decoration: none; }
+.app-card .shot img { width: 100%; height: 100%; object-fit: cover; }
+.app-card .info { flex: 1; padding: 10px 14px; overflow-wrap: anywhere; }
+.app-card h3 { margin: 0 0 4px; font-size: 1.05rem; }
+.app-card h3 a { color: var(--text); }
+.app-card p { margin: 6px 0 0; font-size: .9rem; }
+.app-card .actions { padding: 0 14px 12px; }
