@@ -5,7 +5,7 @@
   }
 
   // בווינדוס מורידים את אפליקציית המחשב. בתוך האפליקציה עצמה אין כפתור
-  const SETUP = 'https://github.com/better-world-il/tzmicha/releases/download/app-v3.0.0/BeitHayotzer-Setup.exe';
+  const SETUP = 'https://github.com/better-world-il/tzmicha/releases/download/app-v01.00.01/BeitHayotzer-Setup-01.00.01.exe';
   const inApp = /Electron/i.test(navigator.userAgent);
   const windows = /Windows/i.test(navigator.userAgent);
 
